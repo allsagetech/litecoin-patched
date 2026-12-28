@@ -10,6 +10,7 @@
 #include <deploymentinfo.h>
 #include <hash.h> // for signet block challenge hash
 #include <script/interpreter.h>
+#include <util/strencodings.h>
 #include <util/string.h>
 #include <util/system.h>
 
@@ -388,6 +389,17 @@ public:
         consensus.vDeployments[Consensus::DEPLOYMENT_MWEB_EXIT].nStartTime = Consensus::BIP9Deployment::NEVER_ACTIVE;
         consensus.vDeployments[Consensus::DEPLOYMENT_MWEB_EXIT].nTimeout = Consensus::BIP9Deployment::NO_TIMEOUT;
 
+        // Only the dedicated private challenge (push "LIP005-BIP8") opts in.
+        // Its distinct message start keeps rehearsal peers on their own network.
+        if (legacy && consensus.signet_challenge == ParseHex("0b4c49503030352d42495038")) {
+            auto& peg = consensus.vDeployments[Consensus::DEPLOYMENT_LIP005];
+            peg.bit = 6;
+            peg.nStartTime = 0;
+            peg.nTimeout = 0;
+            peg.nStartHeight = consensus.nMinerConfirmationWindow;
+            peg.nTimeoutHeight = Consensus::BIP9Deployment::NO_TIMEOUT;
+        }
+
         // Message start is defined as the first 4 bytes of the sha256d of the block script.
         HashWriter h{};
         h << consensus.signet_challenge;
@@ -589,6 +601,14 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
 {
     MaybeUpdateHeights(args, consensus);
 
+    if (const auto value = args.GetArg("-lip005height")) {
+        const auto height = ToIntegral<int>(*value);
+        if (!height || *height <= 0) {
+            throw std::runtime_error("-lip005height requires a positive block height");
+        }
+        consensus.lip005_height = *height;
+    }
+
     if (!args.IsArgSet("-vbparams")) return;
 
     for (const std::string& strDeployment : args.GetArgs("-vbparams")) {
@@ -611,7 +631,7 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         }
         bool found = false;
         for (int j=0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
-            if (vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
+            if (j != Consensus::DEPLOYMENT_LIP005 && vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
                 UpdateVersionBitsParameters(Consensus::DeploymentPos(j), nStartTime, nTimeout, nStartHeight, nTimeoutHeight);
                 found = true;
                 LogPrintf("Setting version bits activation parameters for %s to start=%ld, timeout=%ld, start_height=%d, timeout_height=%d\n", vDeploymentParams[0], nStartTime, nTimeout, nStartHeight, nTimeoutHeight);
@@ -633,6 +653,9 @@ const CChainParams &Params() {
 
 std::unique_ptr<const CChainParams> CreateChainParams(const ArgsManager& args, const std::string& chain)
 {
+    if (chain != CBaseChainParams::REGTEST && args.IsArgSet("-lip005height")) {
+        throw std::runtime_error("-lip005height is only available on regtest");
+    }
     if (chain == CBaseChainParams::MAIN) {
         return std::unique_ptr<CChainParams>(new CMainParams());
     } else if (chain == CBaseChainParams::TESTNET) {

@@ -46,6 +46,9 @@ DIST_CONTRIB = \
 	       $(top_srcdir)/test/sanitizer_suppressions/lsan \
 	       $(top_srcdir)/test/sanitizer_suppressions/tsan \
 	       $(top_srcdir)/test/sanitizer_suppressions/ubsan \
+	       $(top_srcdir)/contrib/lip005/pool.py \
+	       $(top_srcdir)/contrib/lip005/test_pool.py \
+	       $(top_srcdir)/contrib/lip005/README.md \
 	       $(top_srcdir)/contrib/linearize/linearize-data.py \
 	       $(top_srcdir)/contrib/linearize/linearize-hashes.py \
 	       $(top_srcdir)/contrib/signet/miner
@@ -251,6 +254,25 @@ endif
 dist_noinst_SCRIPTS = autogen.sh
 
 EXTRA_DIST = $(DIST_SHARE) $(DIST_CONTRIB) $(WINDOWS_PACKAGING) $(OSX_PACKAGING) $(BIN_CHECKS)
+
+EXTRA_DIST += \
+    doc/lips/README.md \
+    doc/lips/check_vectors.py \
+    doc/lips/implementation.md \
+    doc/lips/lip-005.md \
+    doc/lips/lip-007.md \
+    doc/lips/regtest.md \
+    doc/lips/test_accounts.py \
+    doc/lips/test_jobs.py \
+    doc/lips/test_mining.py \
+    doc/lips/test_peg.py \
+    doc/lips/test_regtest.py \
+    doc/lips/test_sidechain.py \
+    doc/lips/test_sync.py \
+    doc/lips/test_voting.py \
+    doc/lips/test_wallet.py \
+    doc/lips/test_wire.py \
+    doc/lips/vectors.json
 
 EXTRA_DIST += \
     test/functional \

@@ -742,6 +742,7 @@ const RPCResult getblock_vin{
                     {RPCResult::Type::STR_HEX, "hex", "The raw public key script bytes, hex-encoded"},
                     {RPCResult::Type::STR, "address", /*optional=*/true, "The Litecoin address (only if a well-defined address exists)"},
                     {RPCResult::Type::STR, "type", "The type (one of: " + GetAllOutputTypes() + ")"},
+                    {RPCResult::Type::STR_HEX, "registration", /*optional=*/true, "LIP005 registration ID in wire order (drivechain scripts only)"},
                 }},
             }},
         }},
@@ -1140,6 +1141,7 @@ static RPCHelpMan gettxout()
                     {RPCResult::Type::STR, "desc", "Inferred descriptor for the output"},
                     {RPCResult::Type::STR_HEX, "hex", "The raw public key script bytes, hex-encoded"},
                     {RPCResult::Type::STR, "type", "The type, eg pubkeyhash"},
+                    {RPCResult::Type::STR_HEX, "registration", /*optional=*/true, "LIP005 registration ID in wire order (drivechain scripts only)"},
                     {RPCResult::Type::STR, "address", /*optional=*/true, "The Litecoin address (only if a well-defined address exists)"},
                 }},
                 {RPCResult::Type::BOOL, "coinbase", "Coinbase or not"},
@@ -1451,6 +1453,7 @@ UniValue DeploymentInfo(const CBlockIndex* blockindex, const ChainstateManager& 
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_TAPROOT);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_MWEB);
     SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_MWEB_EXIT);
+    SoftForkDescPushBack(blockindex, softforks, chainman, Consensus::DEPLOYMENT_LIP005);
     return softforks;
 }
 } // anon namespace

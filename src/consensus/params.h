@@ -11,6 +11,7 @@
 #include <chrono>
 #include <limits>
 #include <map>
+#include <optional>
 #include <vector>
 
 namespace Consensus {
@@ -34,7 +35,8 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TAPROOT, // Deployment of Schnorr/Taproot (BIPs 340-342)
     DEPLOYMENT_MWEB, // Deployment of MWEB (LIPs 0002-0004)
     DEPLOYMENT_MWEB_EXIT, // Restrict MWEB to disclosed pegouts
-    // NOTE: Also add new deployments to VersionBitsDeploymentInfo in versionbits.cpp
+    DEPLOYMENT_LIP005, // BIP8 on the private rehearsal Signet only
+    // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
 constexpr bool ValidDeployment(DeploymentPos dep) { return dep < MAX_VERSION_BITS_DEPLOYMENTS; }
@@ -140,6 +142,25 @@ struct Params {
 
     /** Frozen MWEB output IDs that may not be spent. */
     std::vector<uint256> frozen_mweb_output_ids;
+
+    /** Fixed activation height for regtest only. */
+    std::optional<int> lip005_height;
+
+    // Stable lower bound for the peg database and pruning. A missed threshold
+    // can delay enforcement. Always use LIP005ActiveAfter for block rules.
+    std::optional<int> LIP005TrackingHeight() const
+    {
+        const auto& dep = vDeployments[DEPLOYMENT_LIP005];
+        if (signet_blocks && dep.nStartTime == 0 && dep.nTimeout == 0) {
+            return static_cast<int>(dep.nStartHeight + 2 * nMinerConfirmationWindow);
+        }
+        return lip005_height;
+    }
+
+    bool IsLIP005Active(int height) const
+    {
+        return lip005_height && height >= *lip005_height;
+    }
 
     int DeploymentHeight(BuriedDeployment dep) const
     {

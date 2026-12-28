@@ -49,4 +49,14 @@ inline bool DeploymentEnabled(const Consensus::Params& params, Consensus::Deploy
     return params.vDeployments[dep].nStartTime != Consensus::BIP9Deployment::NEVER_ACTIVE;
 }
 
+// Use the candidate block's ancestry, including during replay and reorgs.
+// A local cache avoids sharing block index pointers between chainstate managers.
+inline bool LIP005ActiveAfter(const CBlockIndex* parent, const Consensus::Params& params)
+{
+    if (params.lip005_height) return params.IsLIP005Active(parent ? parent->nHeight + 1 : 0);
+    if (!params.signet_blocks || !DeploymentEnabled(params, Consensus::DEPLOYMENT_LIP005)) return false;
+    VersionBitsCache cache;
+    return DeploymentActiveAfter(parent, params, Consensus::DEPLOYMENT_LIP005, cache);
+}
+
 #endif // BITCOIN_DEPLOYMENTSTATUS_H
