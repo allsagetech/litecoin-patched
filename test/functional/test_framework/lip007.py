@@ -24,14 +24,23 @@ RULES = "52c16d6f14cbe2c3dafc2b3b60ef175498e01e52303bd4fc9b2e24ad2e519c97"
 HEADER = struct.Struct("<HB32sI32sI32sQ32s32s32sqQ")
 
 
-def solve(header, size, target):
+def work_hash(header, algorithm):
+    if algorithm == 1:
+        return hashlib.scrypt(header, salt=header, n=1024, r=1, p=1, dklen=32)
+    if algorithm == 2:
+        return hash256(header)
+    raise ValueError("Unknown LIP007 work algorithm")
+
+
+def solve(header, size, target, *, algorithm=1, max_tries=1000):
     """Mine a native header (8-byte nonce) or Litecoin parent (4-byte nonce)."""
-    for nonce in range(1000):
-        candidate = header[:-size] + nonce.to_bytes(size, "little")
-        work = hashlib.scrypt(candidate, salt=candidate, n=1024, r=1, p=1, dklen=32)
-        if int.from_bytes(work, "little") <= int.from_bytes(bytes.fromhex(target), "little"):
+    limit = int.from_bytes(bytes.fromhex(target), "little")
+    prefix = header[:-size]
+    for nonce in range(max_tries):
+        candidate = prefix + nonce.to_bytes(size, "little")
+        if int.from_bytes(work_hash(candidate, algorithm), "little") <= limit:
             return candidate
-    raise AssertionError("Failed to solve regtest work")
+    raise AssertionError(f"Failed to solve regtest work after {max_tries} attempts")
 
 
 def check_job(job, mode, height, owner, litecoin_height):
@@ -310,6 +319,11 @@ def aux_proof(node, job, *, payout=None, miner_outputs=None):
 def solve_aux(block, target):
     """Solve a parent variant and reconstruct its exact stripped coinbase proof."""
     parent = solve(CBlockHeader.serialize(block), 4, target.to_bytes(32, "little").hex())
+    return assemble_aux_proof(block, parent)
+
+
+def assemble_aux_proof(block, parent):
+    """Attach a solved header to the original parent and construct the coinbase branch."""
     block.nNonce = int.from_bytes(parent[-4:], "little")
     assert_equal(CBlockHeader.serialize(block), parent)
     stripped = block.vtx[0].serialize_without_witness()
@@ -324,18 +338,50 @@ def solve_aux(block, target):
     return parent + struct.pack("<I", len(stripped)) + stripped + bytes([len(siblings)]) + b"".join(siblings)
 
 
-def check_handshake(port, scope):
-    """Reject a different rules digest on the dedicated sidechain socket."""
+def expect_hello(sock, scope):
     hello = b"LIP7\x01\x00" + bytes.fromhex(scope["networkgenesis"] + scope["registration"] + GENESIS + RULES)
-    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
-        received = b""
-        while len(received) < len(hello):
-            chunk = sock.recv(len(hello) - len(received))
-            assert chunk
-            received += chunk
-        assert_equal(received, hello)
+    received = b""
+    while len(received) < len(hello):
+        chunk = sock.recv(len(hello) - len(received))
+        assert chunk
+        received += chunk
+    assert_equal(received, hello)
+    return hello
+
+
+def check_handshake(host, port, scope):
+    """Reject a different rules digest on the dedicated sidechain socket."""
+    with socket.create_connection((host, port), timeout=5) as sock:
+        hello = expect_hello(sock, scope)
         sock.sendall(hello[:-1] + bytes([hello[-1] ^ 1]))
         assert_equal(sock.recv(1), b"")
+
+
+def second_loopback():
+    """Exercise separate hosts without listening on an external interface."""
+    for family, host in ((socket.AF_INET6, "::1"), (socket.AF_INET, "127.0.0.2")):
+        try:
+            with socket.socket(family) as probe:
+                probe.bind((host, 0))
+                return host
+        except OSError:
+            continue
+    return None
+
+
+def check_shared_port(framework, restart, scope, port, endpoint):
+    """One upstream stays silent while a second address on the same port supplies genesis."""
+    framework.log.info("Sync through %s alongside a silent IPv4 peer on the same port", endpoint)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", port))
+        listener.settimeout(30)
+        listener.listen(1)
+        restart(1, f"-lip007connect=127.0.0.1:{port}", f"-lip007connect={endpoint}")
+        with listener.accept()[0] as sock:
+            sock.settimeout(30)
+            expect_hello(sock, scope)
+            framework.wait_until(lambda: framework.nodes[1].getlip007info(scope)["tips"]["sidechain"] == GENESIS)
+            framework.stop_node(1)
 
 
 def exercise_initial_sync(framework, restart, scope, height, tip, owner):
@@ -454,7 +500,11 @@ def test_lip007(framework, registration, owner_program, owner_key=None):
     assert_equal(other.getbestblockhash(), tip)
     assert_raises_rpc_error(-8, "Unconfigured", miner.getlip007info, scope)
     port = p2p_port(8)
-    endpoint = f"127.0.0.1:{port}"
+    alternate = second_loopback() if framework.options.account_boundaries else None
+    if framework.options.account_boundaries and not alternate:
+        framework.log.info("No second loopback address available for the shared-port check")
+    host = alternate or "127.0.0.1"
+    endpoint = f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
     def restart(index, *transport):
         node = framework.nodes[index]
@@ -467,7 +517,12 @@ def test_lip007(framework, registration, owner_program, owner_key=None):
 
     framework.log.info("Start the LIP007 service and verify scope, activation and empty accounts")
     restart(0, f"-lip007bind={endpoint}")
-    restart(1, f"-lip007connect={endpoint}")
+    if alternate:
+        check_shared_port(framework, restart, scope, port, endpoint)
+        # Bind locally on the same port as the remote endpoint for both directions of relay.
+        restart(1, f"-lip007bind=127.0.0.1:{port}", f"-lip007connect={endpoint}")
+    else:
+        restart(1, f"-lip007connect={endpoint}")
     framework.wait_until(lambda: not other.getlip007info(scope)["syncing"])
     for node in (miner, other):
         assert_equal(node.getpeerinfo(), [])
@@ -481,7 +536,7 @@ def test_lip007(framework, registration, owner_program, owner_key=None):
             "scope": scope, "tips": tips, "owner": owner_program, "spendable": 0, "reserved": 0,
             "pending": 0, "immature": 0, "nextsequence": 0, "lastnonce": None, "queued": None,
         })
-    check_handshake(port, scope)
+    check_handshake(host, port, scope)
     assert_raises_rpc_error(-8, "Unconfigured", miner.getlip007info, {**scope, "registration": "00" * 32})
     assert_raises_rpc_error(-8, "nonzero", miner.getlip007account, scope, tips, "00" * 32)
     assert_raises_rpc_error(-22, "lowercase", miner.submitlip007block, scope, "FF")

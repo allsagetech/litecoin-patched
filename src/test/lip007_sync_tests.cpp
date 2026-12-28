@@ -2,9 +2,14 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include <node/lip007_sync.h>
+#include <node/lip007_transport.h>
 #include <test/util/lip007.h>
+#include <util/system.h>
 
 #include <set>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace {
 using namespace lip007_test;
@@ -26,13 +31,67 @@ Bytes Headers(const uint256& anchor, const Header& header)
     return Frame(3, bytes);
 }
 
+Endpoints ParsePeerOptions(const std::vector<std::string>& options)
+{
+    ArgsManager args;
+    args.AddArg("-lip007bind", "", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+    args.AddArg("-lip007connect", "", ArgsManager::ALLOW_ANY, OptionsCategory::DEBUG_TEST);
+    std::vector<const char*> argv{"litecoind"};
+    for (const auto& option : options) argv.push_back(option.c_str());
+    std::string error;
+    BOOST_REQUIRE_MESSAGE(args.ParseParameters(argv.size(), argv.data(), error), error);
+    return ParseEndpoints(args);
+}
+
+BOOST_AUTO_TEST_SUITE(lip007_transport_tests)
+
+BOOST_AUTO_TEST_CASE(distinct_peer_addresses)
+{
+    BOOST_CHECK(ParsePeerOptions({}).Empty());
+    const auto endpoints = ParsePeerOptions({"-lip007bind=10.1.2.3:19007", "-lip007connect=10.1.2.4:19007",
+                                             "-lip007connect=10.1.2.5:19007", "-lip007connect=[fd12::6]:19007",
+                                             "-lip007connect=127.0.0.1:1", "-lip007connect=[::1]:65535"});
+    BOOST_REQUIRE(endpoints.bind);
+    BOOST_CHECK_EQUAL(endpoints.bind->ToString(), "10.1.2.3:19007");
+    std::set<std::string> addresses;
+    for (const auto& peer : endpoints.connect) addresses.insert(peer.ToString());
+    const std::set<std::string> expected{"10.1.2.4:19007", "10.1.2.5:19007", "[fd12::6]:19007", "127.0.0.1:1", "[::1]:65535"};
+    BOOST_CHECK(addresses == expected);
+
+    std::vector<std::string> peers;
+    for (int i = 1; i <= 8; ++i) peers.push_back("-lip007connect=10.1.2." + std::to_string(i) + ":19007");
+    BOOST_CHECK_EQUAL(ParsePeerOptions(peers).connect.size(), 8U);
+    peers.push_back("-lip007connect=10.1.2.9:19007");
+    BOOST_CHECK_THROW(ParsePeerOptions(peers), std::invalid_argument);
+}
+
+BOOST_AUTO_TEST_CASE(invalid_peer_addresses)
+{
+    // Compare the parsed address and port even when the IPv6 spellings differ.
+    for (const std::string option : {"-lip007bind=", "-lip007connect="}) {
+        BOOST_CHECK_THROW(ParsePeerOptions({option + "[fd12:0:0:0:0:0:0:1]:19007", "-lip007connect=[fd12::1]:19007"}),
+                          std::invalid_argument);
+        for (const auto* address : {"localhost:1", "0.0.0.0:1", "[::]:1", "224.0.0.1:1", "[ff02::1]:1",
+                                    "[fe80::1]:1", "[::ffff:10.1.2.3]:1", "fd12::1:1", "[fd12::1]1", "10.1.2.3:",
+                                    "10.1.2.3:0", "10.1.2.3:65536", "10.1.2.3:+1", "[::1]:-1", "[::1]:1x",
+                                    "255.255.255.255:1", "[127.0.0.1]:1", "[fe80::1%2]:1"}) {
+            BOOST_TEST_CONTEXT(option << address) {
+                BOOST_CHECK_THROW(ParsePeerOptions({option + address}), std::invalid_argument);
+            }
+        }
+    }
+}
+
+BOOST_AUTO_TEST_SUITE_END()
+
 struct SyncFixture : ForkFixture {
     const LitecoinSnapshot tip = At(CREDIT);
     Chain remote = Instance();
     Mining local_mining;
     Mining remote_mining;
-    Peer local{network, registration};
-    Peer peer{network, registration};
+    const ProfileSpec regtest = ProfileSpec::Regtest(network);
+    Peer local{regtest, registration};
+    Peer peer{regtest, registration};
 
     SyncFixture()
     {
@@ -97,6 +156,38 @@ struct SyncFixture : ForkFixture {
 
 BOOST_FIXTURE_TEST_SUITE(lip007_sync_tests, SyncFixture)
 
+BOOST_AUTO_TEST_CASE(hello_uses_selected_profile)
+{
+    auto params = regtest.params;
+    params.aux = false;
+    params.genesis_time = NOW - 1;
+    const auto spec = ProfileSpec::Production(network, params);
+    BOOST_REQUIRE(spec);
+    auto activation = ActivationState();
+    auto& proposal = activation.registrations.at(registration).proposal;
+    proposal.genesis = spec->genesis;
+    proposal.rules = spec->rules;
+    proposal.aux = params.aux;
+    auto trial = Chain::Create(*spec, registration, activation);
+    BOOST_REQUIRE(trial && trial->Refresh(tip) == ViewStatus::VALID);
+
+    Peer first{*spec, registration};
+    Peer second{*spec, registration};
+    const auto hello = first.Hello();
+    BOOST_CHECK_EQUAL(HexStr(hello), "4c4950370100" + HexStr(network) + HexStr(registration) +
+                                    HexStr(spec->genesis) + HexStr(spec->rules));
+    BOOST_REQUIRE(first.Receive(second.Hello(), *trial, local_mining, tip, NOW));
+    BOOST_REQUIRE(second.Receive(hello, *trial, remote_mining, tip, NOW));
+    BOOST_CHECK(first.TakeOutput() == Frame(1, spec->genesis));
+    BOOST_CHECK(second.TakeOutput() == Frame(1, spec->genesis));
+
+    // Keep the network and registration fixed so only the profile differs.
+    Peer other{*spec, registration};
+    BOOST_CHECK(!other.Receive(local.Hello(), *trial, local_mining, tip, NOW));
+    BOOST_CHECK(!local.Receive(hello, chain, local_mining, tip, NOW));
+    BOOST_CHECK(!first.Poll(chain, local_mining, tip, NOW));
+}
+
 BOOST_AUTO_TEST_CASE(hello_fragmented_frames_and_eof)
 {
     const auto hello = local.Hello();
@@ -105,7 +196,7 @@ BOOST_AUTO_TEST_CASE(hello_fragmented_frames_and_eof)
     for (size_t pos : {0, 4, 6, 38, 70, 102, 133}) {
         auto bad = hello;
         bad[pos] ^= 1;
-        Peer rejected{network, registration};
+        Peer rejected{regtest, registration};
         BOOST_CHECK(!rejected.Receive(bad, chain, local_mining, tip, NOW));
         BOOST_CHECK(!rejected.Ready() && rejected.TakeOutput().empty());
     }
@@ -136,7 +227,7 @@ BOOST_AUTO_TEST_CASE(prefix_and_response_validation)
             Bytes{0, 32, 0, 0, 0}, Bytes{10, 32, 0, 0, 0}, Bytes{1, 31, 0, 0, 0},
             Bytes{5, 1, 9, 61, 0}, Bytes{8, 0, 0, 0, 0}, Bytes{8, 161, 134, 1, 0},
             Frame(5, aux), Frame(8, request), Headers(chain.Genesis(), auxiliary.header)}) {
-        Peer rejected{network, registration};
+        Peer rejected{regtest, registration};
         BOOST_REQUIRE(rejected.Receive(peer.Hello(), chain, local_mining, tip, NOW));
         BOOST_CHECK(!rejected.Receive(invalid, chain, local_mining, tip, NOW));
     }
@@ -167,7 +258,7 @@ BOOST_AUTO_TEST_CASE(one_outstanding_request_timeout_and_missing)
     BOOST_CHECK(local.TakeOutput() == Frame(7, txid));
     BOOST_CHECK(!local.Receive(Frame(9, missing), chain, local_mining, tip, NOW));
 
-    local = Peer{network, registration};
+    local = Peer{regtest, registration};
     RequestAux();
     BOOST_CHECK(!local.Poll(chain, local_mining, tip, NOW + 61));
 }
@@ -175,7 +266,7 @@ BOOST_AUTO_TEST_CASE(one_outstanding_request_timeout_and_missing)
 BOOST_AUTO_TEST_CASE(headers_do_not_credit_work_and_bad_proofs_are_retriable)
 {
     // The alternate source only announced genesis and need not send a new TIP.
-    Peer alternate{network, registration};
+    Peer alternate{regtest, registration};
     BOOST_REQUIRE(alternate.Receive(peer.Hello(), chain, local_mining, tip, NOW));
     BOOST_REQUIRE(alternate.Receive(Frame(1, chain.Genesis()), chain, local_mining, tip, NOW));
     BOOST_CHECK(alternate.TakeOutput() == Frame(1, chain.Genesis()));
@@ -208,7 +299,7 @@ BOOST_AUTO_TEST_CASE(reconnect_resumes_without_announcing_intermediate_tips)
     RequestAux();
     const auto target = local.RemoteTip();
     BOOST_REQUIRE(target);
-    local = Peer{network, registration, target};
+    local = Peer{regtest, registration, target};
     local.SetPublishing(false);
     const auto hello = peer.Hello();
     BOOST_REQUIRE(local.Receive(Span<const unsigned char>{hello}.first(133), chain, local_mining, tip, NOW));
@@ -499,7 +590,7 @@ BOOST_AUTO_TEST_CASE(missing_transaction_retries_without_another_inventory)
     BOOST_CHECK(!local.TakeMissingTransaction(false));
     BOOST_CHECK(!local.TakeUnavailable(false));
     BOOST_CHECK(!local.RetryTransaction(*retry));
-    Peer alternate{network, registration};
+    Peer alternate{regtest, registration};
     BOOST_CHECK(!alternate.RetryTransaction(*retry));
     BOOST_REQUIRE(alternate.Receive(peer.Hello(), chain, local_mining, tip, NOW));
     BOOST_CHECK(alternate.TakeOutput() == Frame(1, chain.Genesis()));
@@ -697,7 +788,7 @@ BOOST_AUTO_TEST_CASE(request_first_gap_and_back_off_missing_peer)
     // Neither stream sends a TIP that could restart the parent download.
     const auto displaced = Mine(*chain.Selected(), At(CREDIT, true), 60);
     const auto busy = displaced.header.GetID();
-    Peer alternate{network, registration, busy};
+    Peer alternate{regtest, registration, busy};
     BOOST_REQUIRE(alternate.Receive(peer.Hello(), chain, local_mining, tip, NOW + 1));
     BOOST_REQUIRE(!alternate.TakeOutput().empty());
     BOOST_REQUIRE(alternate.Receive(Headers(chain.Genesis(), displaced.header), chain, local_mining, tip, NOW + 1));

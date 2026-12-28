@@ -5,12 +5,15 @@
 
 #include <consensus/lip005_tx.h>
 #include <primitives/block.h>
+#include <streams.h>
 #include <test/util/lip007.h>
 #include <util/strencodings.h>
 
 #include <boost/test/unit_test.hpp>
 
+#include <algorithm>
 #include <limits>
+#include <set>
 
 namespace {
 using namespace lip007;
@@ -70,7 +73,9 @@ struct AccountFixture : BasicTestingSetup {
         registration.origin = {uint256{ParseHex("9e5adff48121c5ff038ed3d00ae338fc0de6376ebe764fea7db1c306d6f02666")}, 1, 1};
         registration.activation = Reference(ACTIVATION);
         registration.activation_height = ACTIVATION;
-        genesis = RegtestGenesis(network, reg, activation, profile).value();
+        const auto spec = ProfileSpec::Regtest(network);
+        profile = spec.Bind(reg);
+        genesis = GenesisState(spec, reg, activation).value();
         const auto tx = DecodeTransaction(request, reg).value();
         const auto& terms = std::get<lip005::Request>(tx.action).terms;
         bundle = std::make_shared<const lip005::Bundle>(
@@ -138,17 +143,72 @@ struct AccountFixture : BasicTestingSetup {
 
 BOOST_FIXTURE_TEST_SUITE(lip007_accounts_tests, AccountFixture)
 
+BOOST_AUTO_TEST_CASE(production_manifest_and_bounds)
+{
+    // Independent wire-order example. These are synthetic test values.
+    const uint256 net{ParseHex("000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f")};
+    const ProfileParams params{1, true, 1000, uint256S("0100"), uint256S("0fff"), 12, 2};
+    const auto spec = ProfileSpec::Production(net, params);
+    BOOST_REQUIRE(spec);
+    BOOST_CHECK_EQUAL(spec->manifest,
+        "LIP-production-v1 network=000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+        " lip005=1 lip007=1 accounts=v3 algorithm=1 aux=1 time=1000"
+        " target=0001000000000000000000000000000000000000000000000000000000000000"
+        " limit=ff0f000000000000000000000000000000000000000000000000000000000000"
+        " spacing=12 epoch=2 maturity=100 request=owner-sequence minref=deciding-block nonce=branch closure=empty history=full");
+    BOOST_CHECK_EQUAL(HexStr(spec->rules), "3c00c5081cd4676fe2600cf37633ffcd1a5eaaa8b674d3b6a03ea0ec13aa5c40");
+    BOOST_CHECK_EQUAL(HexStr(spec->genesis), "c0fbf5d54a12837a95d76db8af24dda68215d63c5ebda719cb637627ed1584cc");
+    const auto other = ProfileSpec::Production(network, params);
+    BOOST_REQUIRE(other);
+    BOOST_CHECK(other->rules != spec->rules && other->genesis != spec->genesis);
+    auto revised = params;
+    ++revised.spacing;
+    const auto changed = ProfileSpec::Production(net, revised);
+    BOOST_REQUIRE(changed);
+    BOOST_CHECK(changed->rules != spec->rules && changed->genesis != spec->genesis);
+
+    const auto v3 = ProfileSpec::Regtest(network);
+    const auto same_work = ProfileSpec::Production(network, v3.params);
+    BOOST_REQUIRE(same_work);
+    BOOST_CHECK(same_work->rules != v3.rules && same_work->genesis != v3.genesis);
+    BOOST_CHECK(!same_work->Matches(activation.registrations.at(reg).proposal));
+
+    BOOST_CHECK(!ProfileSpec::Production({}, params));
+    const auto invalid = [&](ProfileParams p) { return !ProfileSpec::Production(net, p); };
+    auto p = params;
+    p.algorithm = 3;
+    BOOST_CHECK(invalid(p));
+    p.algorithm = 2; // AuxPoW is only available with Scrypt.
+    BOOST_CHECK(invalid(p));
+    p = params;
+    p.initial_target.SetNull();
+    BOOST_CHECK(invalid(p));
+    p = params;
+    p.limit = uint256{1};
+    BOOST_CHECK(invalid(p));
+    p = params;
+    p.epoch = 1;
+    BOOST_CHECK(invalid(p));
+    p = params;
+    p.spacing = 3;
+    BOOST_CHECK(invalid(p));
+    p.spacing = 4;
+    BOOST_CHECK(ProfileSpec::Production(net, p));
+    p.genesis_time = std::numeric_limits<uint64_t>::max();
+    BOOST_CHECK(invalid(p));
+}
+
 BOOST_AUTO_TEST_CASE(registration_and_signed_envelope)
 {
     BOOST_CHECK_EQUAL(profile.spacing, 60U);
     BOOST_CHECK(profile.aux && profile.algorithm == 1);
-    BOOST_CHECK(!RegtestGenesis(uint256{2}, reg, activation, profile));
+    BOOST_CHECK(!GenesisState(ProfileSpec::Regtest(uint256{2}), reg, activation));
     auto& registered = activation.registrations.at(reg);
     registered.proposal.aux = false;
-    BOOST_CHECK(!RegtestGenesis(network, reg, activation, profile));
+    BOOST_CHECK(!GenesisState(ProfileSpec::Regtest(network), reg, activation));
     registered.proposal.aux = true;
     registered.proposal.rules.SetNull();
-    BOOST_CHECK(!RegtestGenesis(network, reg, activation, profile));
+    BOOST_CHECK(!GenesisState(ProfileSpec::Regtest(network), reg, activation));
     const auto tx = DecodeTransaction(request, reg);
     BOOST_REQUIRE(tx);
     BOOST_CHECK_EQUAL(HexStr(tx->id), "12a1e596abadcabcf755df52ef30bdc2bf7ce5fd027a0e7c0dbb27f891780d65");
@@ -179,6 +239,81 @@ BOOST_AUTO_TEST_CASE(registration_and_signed_envelope)
             Sign(reg, 1, std::numeric_limits<uint64_t>::max(), 0, Send(owner, 1))}) {
         BOOST_CHECK(!DecodeTransaction(invalid, reg));
     }
+}
+
+BOOST_AUTO_TEST_CASE(history_pages_reuse_and_isolation)
+{
+    auto funded = Connect(genesis, Child(genesis, CREDIT), history);
+    // The owner's page is initially full. Sending to a new account splits it
+    // and relocates the sender's node before Execute increments its sequence.
+    for (uint32_t i = 1; i < 64; ++i) {
+        uint256 id;
+        WriteLE32(id.begin() + 1, i);
+        funded.accounts[id].sequence = i;
+    }
+    const auto transfer = Sign(reg, 1, 0, 0, Send(miner, 1));
+    const auto sent = Connect(funded, Child(funded, CREDIT, {transfer}), {});
+    BOOST_CHECK_EQUAL(sent.accounts.at(owner).sequence, 1U);
+    BOOST_CHECK_EQUAL(sent.accounts.at(owner).spendable, INITIAL - 1);
+    BOOST_CHECK_EQUAL(sent.accounts.at(miner).spendable, 1);
+    BOOST_CHECK_EQUAL(funded.accounts.at(owner).sequence, 0U);
+    BOOST_CHECK(!funded.accounts.count(miner));
+
+    for (uint32_t i = 1; i <= 1024; ++i) {
+        uint256 id;
+        WriteLE32(id.begin(), i);
+        funded.accounts[id].sequence = i;
+    }
+    const auto idle = Connect(funded, Child(funded, CREDIT), {});
+    Balances projected;
+    BOOST_REQUIRE(ProjectAccounts(funded, CREDIT, Reference(CREDIT), {}, projected) == Status::VALID);
+    const auto requested = Connect(funded, Child(funded, CREDIT, {request}, 1000), {});
+    size_t detached{0};
+    for (const auto& [id, value] : funded.accounts) {
+        BOOST_CHECK(&idle.accounts.at(id) == &value);
+        BOOST_CHECK(&projected.accounts.at(id) == &value);
+        if (&requested.accounts.at(id) != &value) ++detached;
+    }
+    BOOST_CHECK(detached > 0 && detached <= 64);
+    BOOST_CHECK_EQUAL(requested.accounts.at(owner).sequence, 1U);
+    BOOST_CHECK_EQUAL(funded.accounts.at(owner).spendable, INITIAL);
+    BOOST_CHECK_EQUAL(idle.accounts.at(owner).sequence, 0U);
+    BOOST_CHECK_EQUAL(projected.accounts.at(owner).sequence, 0U);
+    BOOST_CHECK_EQUAL(sent.accounts.size(), 65U);
+}
+
+BOOST_AUTO_TEST_CASE(history_order_and_deposit_encoding)
+{
+    Balances parent;
+    std::set<COutPoint> ordered;
+    std::set<uint256> keys;
+    for (uint32_t i = 1024; i > 0; --i) {
+        uint256 id;
+        WriteLE32(id.begin(), i);
+        const COutPoint outpoint{id, i};
+        ordered.insert(outpoint);
+        keys.insert(id);
+        BOOST_REQUIRE(parent.deposits.Insert(outpoint));
+        BOOST_REQUIRE(parent.closed.Insert({id, ClosedRequest{{}, true}}));
+    }
+    auto child = parent;
+    BOOST_CHECK(&*child.deposits.begin() == &*parent.deposits.begin());
+    BOOST_CHECK(&*child.closed.begin() == &*parent.closed.begin());
+    BOOST_CHECK(!child.deposits.Insert(*ordered.begin()));
+    BOOST_CHECK(!child.closed.Insert({*keys.begin(), ClosedRequest{}}));
+    BOOST_CHECK(child.closed.at(*keys.begin()).paid);
+    BOOST_CHECK(child.deposits.Insert(deposit));
+    BOOST_CHECK(child.closed.Insert({request_id, ClosedRequest{}}));
+    BOOST_CHECK(!parent.deposits.count(deposit));
+    BOOST_CHECK(!parent.closed.count(request_id));
+    BOOST_CHECK_EQUAL(child.deposits.size(), ordered.size() + 1);
+    BOOST_CHECK_EQUAL(child.closed.size(), keys.size() + 1);
+    BOOST_CHECK(std::equal(parent.closed.begin(), parent.closed.end(), keys.begin(), keys.end(),
+                          [](const auto& item, const auto& id) { return item.first == id; }));
+    CDataStream expected(SER_DISK, 0), encoded(SER_DISK, 0);
+    expected << ordered;
+    encoded << parent.deposits;
+    BOOST_CHECK_EQUAL_COLLECTIONS(encoded.begin(), encoded.end(), expected.begin(), expected.end());
 }
 
 BOOST_AUTO_TEST_CASE(deposit_maturity_history_and_projection)

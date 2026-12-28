@@ -430,6 +430,18 @@ class LIP005DeploymentTest(BitcoinTestFramework):
         self.check_template(immediate, active=True)
         self.check_template(delayed, active=False)
 
+        self.log.info("Check deployment help distinguishes BIP8 lock-in from BIP9 failure")
+        deployment_help = disabled.help("getdeploymentinfo").splitlines()
+        for field, phrase in (
+            ("height", 'BIP8 and BIP9 only when status_next is "active"'),
+            ("timeout_height", "forces lock-in"),
+            ("timeout", "failure only if the threshold is missed"),
+        ):
+            assert any(f'"{field}"' in line and phrase in line for line in deployment_help), (field, phrase)
+        lip005_help = disabled.help("getlip005info")
+        for phrase in ("Configured regtest height, even before activation", "when nextactive is true. Otherwise null"):
+            assert phrase in lip005_help, phrase
+
         self.log.info("Run the enforcing regtest examples from getblocktemplate help")
         help_text = immediate.help("getblocktemplate")
         for phrase in ("Required in proposal mode", "Required in template mode only", "lip005-mismatch",
@@ -463,25 +475,33 @@ class LIP005DeploymentTest(BitcoinTestFramework):
             disabled.assert_start_raises_init_error(
                 ["-regtest=0", f"-chain={chain}", "-lip005height=1"],
                 "Error: -lip005height is only available on regtest")
-        self.log.info("Require explicit loopback endpoints and a scoped sidechain instance")
+        self.log.info("Require explicit numeric endpoints and a scoped sidechain instance")
         registration = "-lip007registration=" + "ab" * 32
-        for args in ([registration], ["-lip005height=1", registration[:-2]],
+        disabled.assert_start_raises_init_error(
+            [registration], "Error: -lip007registration requires a configured LIP005 deployment and LIP007 network profile")
+        for args in (["-lip005height=1", registration[:-2]],
                      ["-lip005height=1", registration[:-2] + "AB"],
                      ["-lip005height=1", registration, registration]):
             disabled.assert_start_raises_init_error(
-                args, "Error: -lip007registration requires -lip005height and one 32-byte lowercase wire-order ID")
+                args, "Error: -lip007registration requires one 32-byte lowercase wire-order ID")
         disabled.assert_start_raises_init_error(
             ["-lip007bind=127.0.0.1:11111", "-lip007bind=127.0.0.1:22222"],
             "Error: Only one -lip007bind endpoint is supported")
         disabled.assert_start_raises_init_error(
             [f"-lip007connect=127.0.0.1:{port}" for port in range(11111, 11120)],
             "Error: At most 8 -lip007connect endpoints are supported")
-        disabled.assert_start_raises_init_error(
-            ["-lip007bind=127.0.0.1:12345"], "Error: -lip007bind and -lip007connect require -lip007registration")
+        # Parse private IPv4 and IPv6 without starting any listener or outbound connection.
+        for args in (["-lip007bind=127.0.0.1:12345"],
+                     ["-lip007bind=10.1.0.1:12345", "-lip007connect=10.1.0.2:12345",
+                      "-lip007connect=[fd00::1]:12345"]):
+            disabled.assert_start_raises_init_error(
+                args, "Error: -lip007bind and -lip007connect require -lip007registration")
         for option in ("-lip007bind", "-lip007connect"):
-            for endpoint in ("localhost:1", "0.0.0.0:1", "127.0.0.1", "127.0.0.1:0", "127.0.0.1:65536"):
+            for endpoint in ("localhost:1", "0.0.0.0:1", "[::]:1", "fd00::1:12345", "127.0.0.1",
+                             "127.0.0.1:0", "127.0.0.1:65536"):
                 disabled.assert_start_raises_init_error(
-                    [f"{option}={endpoint}"], "Error: LIP007 endpoints must use 127.0.0.1:port with port in 1..65535")
+                    [f"{option}={endpoint}"],
+                    "Error: LIP007 endpoints must use a unicast IPv4:port or [IPv6]:port with port in 1..65535")
         disabled.assert_start_raises_init_error(
             ["-lip007bind=127.0.0.1:11111", "-lip007connect=127.0.0.1:11111"],
             "Error: LIP007 endpoints must be distinct")

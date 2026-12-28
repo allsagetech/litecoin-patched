@@ -104,6 +104,44 @@ static void AddKey(CWallet& wallet, const CKey& key)
     if (!wallet.AddWalletDescriptor(w_desc, provider, "", false)) assert(false);
 }
 
+BOOST_FIXTURE_TEST_CASE(lip005_reclassify_held_deposit, TestChain100Setup)
+{
+    CWallet wallet(m_node.chain.get(), "", m_args, CreateMockWalletDatabase());
+    LOCK(wallet.cs_wallet);
+    BOOST_REQUIRE(!m_node.chainman->GetConsensus().LIP005TrackingHeight());
+    const auto tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveTip()->GetBlockHash());
+    wallet.SetLastBlockProcessed(100, tip);
+
+    // Simulate a saved confirmation from a deployment that no longer applies.
+    const uint256 id{7};
+    CMutableTransaction payment;
+    payment.vin.emplace_back(uint256{1}, 0);
+    payment.vout.emplace_back(2 * COIN, lip005::TreasuryScript(id));
+    payment.vout.emplace_back(0, lip005::EncodeScript(lip005::Deposit{id, uint256{3}}));
+    const TxStateConfirmed confirmed{tip, 100, 1};
+    CWalletTx old{MakeTransactionRef(payment), confirmed, std::nullopt};
+    old.m_lip005_deposit = old.m_lip005_hold = true;
+    old.m_lip005_previous = COIN;
+    old.m_lip005_checked = tip;
+    BOOST_REQUIRE(wallet.LoadToWallet(old));
+
+    // A rescan sees exactly the same confirmation. Only the classification
+    // changes, which must be enough to persist the correction.
+    const auto* current = wallet.AddToWallet(old.tx, std::nullopt, confirmed);
+    BOOST_REQUIRE(current);
+    CWalletTx saved{nullptr, TxStateInactive{}, std::nullopt};
+    BOOST_REQUIRE(wallet.GetDatabase().MakeBatch()->Read(std::make_pair(DBKeys::TX, old.GetHash()), saved));
+    const auto check = [](const CWalletTx& wtx) {
+        BOOST_CHECK(wtx.isConfirmed());
+        BOOST_CHECK(!wtx.m_lip005_deposit);
+        BOOST_CHECK(!wtx.m_lip005_previous);
+        BOOST_CHECK(wtx.m_lip005_checked.IsNull());
+        BOOST_CHECK(wtx.m_lip005_hold);
+    };
+    check(*current);
+    check(saved);
+}
+
 struct LIP005WalletSetup : TestChain100Setup {
     LIP005WalletSetup() : TestChain100Setup{CBaseChainParams::REGTEST, {"-lip005height=1"}} {}
 };
@@ -145,7 +183,7 @@ BOOST_FIXTURE_TEST_CASE(lip005_deposit_history, LIP005WalletSetup)
         auto& coins = m_node.chainman->ActiveChainstate().CoinsTip();
         lip005::State state;
         state.registrations.emplace(id, reg);
-        coins.SetLIP005State(std::move(state), network, 1, tip->nHeight, tip->GetBlockHash(), tip->pprev->GetBlockHash());
+        coins.SetLIP005State(std::move(state), m_node.chainman->GetConsensus(), tip->nHeight, tip->GetBlockHash(), tip->pprev->GetBlockHash());
     };
     install(99);
     install();
@@ -438,7 +476,8 @@ BOOST_FIXTURE_TEST_CASE(lip007_wallet_profile, LIP005WalletSetup)
     const auto& network = m_node.chainman->GetConsensus().hashGenesisBlock;
     auto& coins = m_node.chainman->ActiveChainstate().CoinsTip();
     lip005::RegistrationState reg;
-    reg.proposal = {1, "Wallet", lip007::RegtestGenesisID(), lip007::RegtestRulesDigest(), 1, true};
+    const auto spec = lip007::ProfileSpec::Regtest(network);
+    reg.proposal = {1, "Wallet", spec.genesis, spec.rules, 1, true};
     reg.origin = {uint256{7}, 1, 1};
     reg.activation = uint256{11};
     reg.activation_height = 2;
@@ -447,7 +486,9 @@ BOOST_FIXTURE_TEST_CASE(lip007_wallet_profile, LIP005WalletSetup)
     const auto install = [&](int deployment = 1) {
         lip005::State state;
         state.registrations.emplace(id, reg);
-        coins.SetLIP005State(std::move(state), network, deployment, tip->nHeight, block, tip->pprev->GetBlockHash());
+        auto params = m_node.chainman->GetConsensus();
+        params.lip005_height = deployment;
+        coins.SetLIP005State(std::move(state), params, tip->nHeight, block, tip->pprev->GetBlockHash());
     };
     const auto check = [&](bool deposit) {
         return m_node.chain->checkLIP007Profile(network, id, block, deposit);
@@ -463,7 +504,7 @@ BOOST_FIXTURE_TEST_CASE(lip007_wallet_profile, LIP005WalletSetup)
     reg.proposal.rules = uint256{31};
     install();
     BOOST_CHECK(check(false) == Profile::UNSUPPORTED);
-    reg.proposal.rules = lip007::RegtestRulesDigest();
+    reg.proposal.rules = spec.rules;
     reg.proposal.aux = false;
     install();
     BOOST_CHECK(check(true) == Profile::UNSUPPORTED);

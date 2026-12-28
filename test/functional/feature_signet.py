@@ -17,6 +17,8 @@ CUSTOM_CHALLENGE = "512103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d
 CUSTOM_CHALLENGE_2_OF_2 = "522103ad5e0edad18cb1f0fc0d28a3d4f1f3e445640337489abb10404f2d1e086be430210359ef5021964fe22d6f8e05b2463c9540ce96883fe3b278760f048f5189f2e6c452ae"
 GENESIS = "41b5ad040995f9deab05f0a61c0e992164f6e689a8ea32a4b7450bd313210a43"
 LEGACY_GENESIS = "5557c281d5f0f394bd38c9c4c6bd641d2920ffae34a3c7713da43eb2ce80a4aa"
+PRIVATE_CHALLENGE = "0b4c49503030352d42495038"
+TEST_REGISTRATION = "ab" * 32
 DEFAULT_MAGIC = "54d26fbd"
 CUSTOM_MAGIC = "0a03cf40"
 CUSTOM_2_OF_2_MAGIC = "7f2df3ca"
@@ -39,7 +41,7 @@ class SignetBasicTest(BitcoinTestFramework):
 
     def set_test_params(self):
         self.chain = "signet"
-        self.num_nodes = 10
+        self.num_nodes = 12
         self.setup_clean_chain = True
         self.rpc_timeout = 240
         self.extra_args = [
@@ -53,6 +55,9 @@ class SignetBasicTest(BitcoinTestFramework):
             ["-signetlegacy", "-signetchallenge=51"],
             [],  # Starts at genesis, then resumes from block 1.
             [],  # Joins the idle network at genesis when the peer already has block 1.
+            [f"-signetchallenge={PRIVATE_CHALLENGE}", "-networkactive=0"],
+            ["-signetlegacy", f"-signetchallenge={PRIVATE_CHALLENGE}", "-networkactive=0",
+             f"-lip007registration={TEST_REGISTRATION}"],
         ]
 
     def setup_network(self):
@@ -108,6 +113,30 @@ class SignetBasicTest(BitcoinTestFramework):
         with node.assert_debug_log(["Bound to 127.0.0.1:39336", "Bound to 0.0.0.0:39335"]):
             self.start_node(0, [f"-conf={isolated}", "-listen=1", "-networkactive=0"])
         assert not node.getnetworkinfo()["networkactive"]
+
+    def check_private_deployment(self):
+        self.log.info("Only the legacy genesis and private challenge together enable the BIP8 rehearsal")
+        for node, genesis in zip(self.nodes[10:12], (GENESIS, LEGACY_GENESIS)):
+            assert_equal(node.getblockhash(0), genesis)
+            assert_equal(node.getblockchaininfo()["signet_challenge"], PRIVATE_CHALLENGE)
+
+        private = self.nodes[11]
+        deployment = private.getdeploymentinfo()["deployments"]["lip005"]
+        assert_equal(deployment["type"], "bip8")
+        assert_equal(deployment["bip8"]["start_height"], 144)
+        assert not private.getlip005info()["nextactive"]
+        scope = {"networkgenesis": bytes.fromhex(LEGACY_GENESIS)[::-1].hex(), "registration": TEST_REGISTRATION}
+        assert not private.getlip007info(scope)["eligible"]
+
+        for index in (0, 6, 10):  # Default, legacy default, and private challenge on the current genesis.
+            node = self.nodes[index]
+            assert "lip005" not in node.getdeploymentinfo()["deployments"]
+            assert not node.getlip005info()["nextactive"]
+            self.stop_node(index)
+            node.assert_start_raises_init_error(
+                [*self.extra_args[index], f"-lip007registration={TEST_REGISTRATION}"],
+                "-lip007registration requires a configured LIP005 deployment and LIP007 network profile",
+                match=ErrorMatch.PARTIAL_REGEX)
 
     def run_test(self):
         self.log.info("basic tests using OP_TRUE challenge")
@@ -210,6 +239,8 @@ class SignetBasicTest(BitcoinTestFramework):
         self.generate(self.nodes[0], 1, maxtries=10000000, sync_fun=self.no_op)
         self.check_initial_sync(self.nodes[8], peer_height=1)
         self.check_initial_sync(self.nodes[9], peer_height=1)
+
+        self.check_private_deployment()
 
         if self.options.signet_default_listener:
             self.check_default_listener()

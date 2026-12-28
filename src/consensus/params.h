@@ -35,7 +35,7 @@ enum DeploymentPos : uint16_t {
     DEPLOYMENT_TAPROOT, // Deployment of Schnorr/Taproot (BIPs 340-342)
     DEPLOYMENT_MWEB, // Deployment of MWEB (LIPs 0002-0004)
     DEPLOYMENT_MWEB_EXIT, // Restrict MWEB to disclosed pegouts
-    DEPLOYMENT_LIP005, // BIP8 on the private rehearsal Signet only
+    DEPLOYMENT_LIP005, // No public schedule or assigned bit.
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in deploymentinfo.cpp
     MAX_VERSION_BITS_DEPLOYMENTS
 };
@@ -46,7 +46,8 @@ constexpr bool ValidDeployment(DeploymentPos dep) { return dep < MAX_VERSION_BIT
  */
 struct BIP9Deployment {
     /** Bit position to select the particular bit in nVersion. */
-    int bit{28};
+    static constexpr int UNASSIGNED = -1;
+    int bit{UNASSIGNED};
     /** Start MedianTime for version bits miner confirmation. Can be a date in the past */
     int64_t nStartTime{NEVER_ACTIVE};
     /** Timeout/expiry MedianTime for the deployment attempt. */
@@ -143,18 +144,18 @@ struct Params {
     /** Frozen MWEB output IDs that may not be spent. */
     std::vector<uint256> frozen_mweb_output_ids;
 
-    /** Fixed activation height for regtest only. */
+    /** Regtest-only fixed height. Versionbits uses the parent block instead. */
     std::optional<int> lip005_height;
 
-    // Stable lower bound for the peg database and pruning. A missed threshold
-    // can delay enforcement. Always use LIP005ActiveAfter for block rules.
+    /** Stable lower bound for database checks and pruning, never an activation test.
+     *  Even with immediate signalling, STARTED and LOCKED_IN each take a full
+     *  period after the first transition out of DEFINED. */
     std::optional<int> LIP005TrackingHeight() const
     {
+        if (lip005_height) return lip005_height;
         const auto& dep = vDeployments[DEPLOYMENT_LIP005];
-        if (signet_blocks && dep.nStartTime == 0 && dep.nTimeout == 0) {
-            return static_cast<int>(dep.nStartHeight + 2 * nMinerConfirmationWindow);
-        }
-        return lip005_height;
+        if (dep.nStartTime == BIP9Deployment::NEVER_ACTIVE) return std::nullopt;
+        return static_cast<int>(3 * nMinerConfirmationWindow);
     }
 
     bool IsLIP005Active(int height) const

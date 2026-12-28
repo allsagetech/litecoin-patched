@@ -193,7 +193,7 @@ public:
                                                          const uint256& wallet_tip, uint256* checked_tip = nullptr) = 0;
 
     enum class LIP007Profile { VALID, STALE, UNAVAILABLE, UNSUPPORTED };
-    //! Check the v3 registration and optionally capture the treasury in the same validated view.
+    //! Match the registration to the configured profile and optionally capture the treasury in the same validated view.
     virtual LIP007Profile checkLIP007Profile(const uint256& network, const uint256& id, const uint256& tip,
                                              bool deposit, std::pair<COutPoint, CAmount>* vault = nullptr) = 0;
 
@@ -207,8 +207,8 @@ public:
     //! Recover the first spent output of a confirmed deposit, when available.
     virtual std::optional<CTxOut> confirmedLIP005Input(const uint256& block, int index, const CTransaction& tx) = 0;
 
-    //! Check the deployment on the confirmed block's own branch.
-    virtual bool lip005ActiveAt(const uint256& block) = 0;
+    //! Whether the deployment applied at confirmation. Unknown if the block has detached.
+    virtual std::optional<bool> lip005ActiveAt(const uint256& block) = 0;
 
     //! Estimate fraction of total transactions verified if blocks up to
     //! the specified block hash are verified.

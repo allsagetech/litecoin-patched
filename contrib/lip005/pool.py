@@ -1,16 +1,20 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or https://opensource.org/licenses/MIT.
-"""Build and check Litecoin regtest templates from an explicit LIP005 pool policy."""
+"""Build and check Litecoin templates from an explicit LIP005 pool policy."""
 
 import argparse
 from functools import lru_cache
-from hashlib import sha256
 import json
 from pathlib import Path
 import re
 from struct import pack, unpack
 import subprocess
 import time
+
+if __package__:
+    from .profile_config import NETWORKS, hash256, identifier, load, load_profile, require
+else:
+    from profile_config import NETWORKS, hash256, identifier, load, load_profile, require
 
 
 # The frozen v3 regtest profile in doc/lips/regtest.md.
@@ -19,30 +23,14 @@ RULES = "52c16d6f14cbe2c3dafc2b3b60ef175498e01e52303bd4fc9b2e24ad2e519c97"
 PAGE_SIZE = 64
 
 
-def require(condition, message):
-    if not condition:
-        raise ValueError(message)
-
-
-def identifier(value):
-    require(isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value), "Expected a 32-byte lowercase ID")
-    return bytes.fromhex(value)
-
-
-def unique_keys(pairs):
-    obj = dict(pairs)
-    require(len(obj) == len(pairs), "Duplicate JSON key")
-    return obj
-
-
-def load(path):
-    return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_keys)
-
-
 def validate(policy):
-    require(isinstance(policy, dict) and set(policy) <= {"networkgenesis", "registrations", "register"}
+    require(isinstance(policy, dict)
+            and set(policy) <= {"networkgenesis", "registrations", "register", "profile", "signal"}
             and isinstance(policy.get("registrations"), dict), "Invalid pool policy")
+    require(isinstance(policy.get("signal", False), bool), "signal must be a boolean")
     identifier(policy.get("networkgenesis"))
+    if "profile" in policy:
+        identifier(policy["profile"])
     if "register" in policy:
         item = policy["register"]
         require(isinstance(item, dict) and set(item) == {"tip", "slot", "name"}
@@ -73,10 +61,6 @@ def script(kind, body):
     else:
         push = pack("<BH", 77, size)
     return (b"\x6a" + push + payload).hex()
-
-
-def hash256(data):
-    return sha256(sha256(data).digest()).digest()
 
 
 def network(rpc):
@@ -154,10 +138,38 @@ def bundle_script(side, scope, tips, requests, balance, has_capacity):
     return script(5, reg + bytes([len(requests)]) + entries + pack("<QQ", total, fees))
 
 
-def plan(policy, rpc, sides=None):
+def signal_bit(rpc, info, rules):
+    """Resolve the next block's versionbit from the same Litecoin parent."""
+    parent = info["bestblock"]
+    status = rpc("getdeploymentinfo", parent)
+    require(status["hash"] == parent and status["height"] == info["height"], "Stale deployment state")
+    deployment = status["deployments"].get("lip005")
+    if deployment is None:
+        return None  # Disabled or fixed-height regtest.
+    mode = deployment["type"]
+    require(mode in ("bip8", "bip9") and deployment["active"] is False, "Inconsistent LIP005 deployment")
+    details = deployment[mode]
+    if details["status_next"] in ("defined", "failed"):
+        return None
+    require(details["status_next"] in ("started", "locked_in"), "Unexpected LIP005 deployment state")
+    if details["status"] == "defined" and details["status_next"] == "started":
+        # getdeploymentinfo only reports the bit for the current block. At
+        # this first boundary, pin it from the next template before saving work.
+        template = rpc("getblocktemplate", {"rules": rules + ["lip005"]})
+        require(template["previousblockhash"] == parent, "Stale signaling template")
+        bit = template["vbavailable"].get("!lip005")
+    else:
+        bit = details.get("bit")
+    require(type(bit) is int and 0 <= bit < 29, "Invalid LIP005 signaling bit")
+    return bit
+
+
+def plan(policy, rpc, sides=None, *, profile=None):
     """Rebuild from parent state. Never consume a choice because a block was observed."""
     validate(policy)
-    require(network(rpc) == policy["networkgenesis"], "Wrong Litecoin network")
+    require(policy.get("profile") == (profile.rules if profile else None), "Pool policy profile mismatch")
+    expected_network = profile.networkgenesis if profile else NETWORKS["regtest"]
+    require(expected_network == policy["networkgenesis"] == network(rpc), "Wrong Litecoin network")
     info = rpc("getlip005info")
     tip = info["bestblock"]
     height = info["height"] + 1
@@ -169,10 +181,18 @@ def plan(policy, rpc, sides=None):
 
     # An explicit pin applies independently of the saved mining choices.
     sides = sides or {}
+    if profile:
+        for side in sides.values():
+            require(network(side) == expected_network, "Wrong Litecoin network on sidechain node")
     tips = {reg: side_tip(side, scope_for(reg), tip) for reg, side in sides.items()}
     actions = {}
     result = {"policy": policy, "tip": tip, "sidechains": tips, "selected": actions, "request": request}
     if not info["nextactive"]:
+        if policy.get("signal"):
+            bit = signal_bit(rpc, info, rules)
+            if bit is not None:
+                result["signal"] = bit
+                rules.append("lip005")
         return result
     rules.append("lip005")
 
@@ -180,14 +200,25 @@ def plan(policy, rpc, sides=None):
     def registration(reg):
         return rpc("getlip005registration", reg, tip)
 
+    if profile:
+        for reg in set(sides).union(policy["registrations"]):
+            if reg in info["slots"]:
+                # Match exactly the four fields checked by ProfileSpec::Matches.
+                require(bytes.fromhex(registration(reg)["proposal"]).endswith(profile.commitment),
+                        f"Registration {reg} does not match the selected profile")
+
     votes, proposals, lifecycle, payouts = [], [], [], []
     opening = policy.get("register")
+    genesis = profile.genesis if profile else GENESIS
     if (opening and opening["tip"] == tip and info["slots"][opening["slot"]] is None
-            and not any(registration_genesis(registration(reg)["proposal"]) == GENESIS
+            and not any(registration_genesis(registration(reg)["proposal"]) == genesis
                         for reg in info["slots"] if reg is not None)):
-        name = opening["name"].encode("ascii")
-        lifecycle.append(script(1, bytes([opening["slot"], len(name)]) + name
-                                + bytes.fromhex(GENESIS + RULES) + b"\x01\x00\x01"))
+        if profile:
+            lifecycle.append(profile.registration_script(opening["slot"], opening["name"]))
+        else:
+            name = opening["name"].encode("ascii")
+            lifecycle.append(script(1, bytes([opening["slot"], len(name)]) + name
+                                    + bytes.fromhex(GENESIS + RULES) + b"\x01\x00\x01"))
         result["register"] = True
     for reg, choices in sorted(policy["registrations"].items()):
         if reg not in info["slots"]:
@@ -248,9 +279,22 @@ def fresh(view, rpc, sides=None):
     require(rpc("getlip005info")["bestblock"] == view["tip"], "Stale Litecoin job")
 
 
+def enforcing(view):
+    return "signal" not in view and "lip005" in view["request"]["rules"]
+
+
+def check_signal(version, bit):
+    # Only versions with prefix 001 count. Leave other deployment bits alone.
+    require(type(version) is int and version >> 29 == 1 and version & (1 << bit), "Missing LIP005 signal")
+
+
 def compare(view, block_template, rpc):
     require(block_template["previousblockhash"] == view["tip"], "Wrong template parent")
-    active = "lip005" in view["request"]["rules"]
+    if "signal" in view:
+        bit = block_template.get("vbavailable", {}).get("!lip005")
+        require(type(bit) is int and bit == view["signal"], "Wrong template signaling bit")
+        check_signal(block_template.get("version"), bit)
+    active = enforcing(view)
     require(block_template["rules"].count("!lip005") == int(active), "Wrong template deployment rules")
     instructions = view["request"].get("lip005")
     if not instructions:
@@ -283,6 +327,8 @@ def check(view, job, block_hex, rpc, sides=None):
     compare(view, result, rpc)
     block = bytes.fromhex(block_hex)
     require(block[4:36] == identifier(view["tip"])[::-1], "Wrong final block parent")
+    if "signal" in view:
+        check_signal(int.from_bytes(block[:4], "little"), view["signal"])
     count = 1 + len(result["transactions"])
     if count < 253:
         prefix = bytes([count])
@@ -307,7 +353,7 @@ def check(view, job, block_hex, rpc, sides=None):
         actual = next((s for s in scripts if len(s) >= 76 and s.startswith("6a24aa21a9ed")), None)
         require(actual and actual == result.get("default_witness_commitment"), "Changed or missing witness commitment")
     proposal = {"mode": "proposal", "data": block.hex()}
-    if "lip005" in view["request"]["rules"]:
+    if enforcing(view):
         # Also reject unexpected peg messages in an otherwise ordinary template.
         proposal["lip005"] = result.get("lip005", {"tip": view["tip"], "scripts": [], "payouts": []})
     reason = rpc("getblocktemplate", proposal)
@@ -315,8 +361,9 @@ def check(view, job, block_hex, rpc, sides=None):
     fresh(view, rpc, sides)
 
 
-def client(binary, datadir):
-    command = [binary, "-regtest", "-stdin"]
+def client(binary, datadir, chain="regtest"):
+    flag = {"main": "-chain=main", "test": "-testnet", "regtest": "-regtest"}[chain]
+    command = [binary, flag, "-stdin"]
     if datadir:
         command.append("-datadir=" + datadir)
 
@@ -337,6 +384,8 @@ def client(binary, datadir):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--chain", choices=NETWORKS, default="regtest")
+    parser.add_argument("--profile", type=Path, help="Candidate LIP007 profile JSON (required outside regtest)")
     parser.add_argument("--cli", default="litecoin-cli")
     parser.add_argument("--datadir", help="Litecoin data directory")
     parser.add_argument("--sidechain", action="append", default=[], metavar="ID=DATADIR",
@@ -353,15 +402,26 @@ def main():
     args = parser.parse_args()
     if not args.command:
         parser.error("Choose a command")
-    rpc = client(args.cli, args.datadir)
+    if args.chain != "regtest" and args.profile is None:
+        parser.error("--profile is required outside regtest")
+    expected_network = NETWORKS[args.chain]
+
+    def selected_profile():
+        return load_profile(args.profile, expected_network) if args.profile else None
+
+    rpc = client(args.cli, args.datadir, args.chain)
     sides = {}
     for entry in args.sidechain:
         reg, _, datadir = entry.partition("=")
         identifier(reg)
         require(datadir and reg not in sides, "Expected a unique ID=DATADIR")
-        sides[reg] = client(args.cli, datadir)
+        sides[reg] = client(args.cli, datadir, args.chain)
     if args.command == "init":
-        policy = {"networkgenesis": network(rpc), "registrations": {}}
+        profile = selected_profile()
+        require(network(rpc) == expected_network, "Wrong Litecoin network")
+        policy = {"networkgenesis": expected_network, "registrations": {}}
+        if profile:
+            policy["profile"] = profile.rules
         with args.policy.open("x", encoding="utf-8") as output:
             print(json.dumps(policy, indent=2), file=output)
         return
@@ -369,7 +429,7 @@ def main():
     previous = None
     while True:
         try:
-            view = plan(load(args.policy), rpc, sides)
+            view = plan(load(args.policy), rpc, sides, profile=selected_profile())
             if args.command == "inspect":
                 fresh(view, rpc, sides)
                 print(json.dumps(view, indent=2))

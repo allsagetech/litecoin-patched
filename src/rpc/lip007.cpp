@@ -166,7 +166,7 @@ UniValue Handle(Action action, const JSONRPCRequest& request)
     LOCK(cs_main);
     const auto& service = node.sidechain;
     if (!service || !scope.isObject() || scope.size() != 2 ||
-        !scope["networkgenesis"].isStr() || scope["networkgenesis"].get_str() != HexStr(service->network) ||
+        !scope["networkgenesis"].isStr() || scope["networkgenesis"].get_str() != HexStr(service->profile.network) ||
         !scope["registration"].isStr() || scope["registration"].get_str() != HexStr(service->registration)) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, "Unconfigured LIP007 scope");
     }
@@ -461,7 +461,7 @@ RPCHelpMan submitlip007transaction()
 
 RPCHelpMan getlip007job()
 {
-    return Method(Action::JOB, "getlip007job", "Create a native Scrypt or auxiliary work template for these tips.",
+    return Method(Action::JOB, "getlip007job", "Create native Scrypt or SHA256d work, or auxiliary work when enabled, for these tips.",
                   {SCOPE, TIPS, {"mode", RPCArg::Type::NUM, REQUIRED, "0 for native or 1 for auxiliary"},
                    {"miner", RPCArg::Type::STR_HEX, REQUIRED, "32-byte reward program"}}, {
                       {Type::STR_HEX, "jobid", "Opaque job handle"},

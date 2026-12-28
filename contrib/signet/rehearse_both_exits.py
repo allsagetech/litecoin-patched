@@ -60,7 +60,7 @@ def prepare(src, out):
     out.mkdir(mode=0o700, parents=True)
     shutil.copytree(data, out / "node")
     r = {"scope":scope, "units":"litoshis", "start":prev["final"], "miners":miners, "others":others,
-         "source_wallet":50 * COIN - COIN - prev["deposit_fee"], "vault_input":prev["vault_outpoint"],
+         "node_mocktime":prev["node_mocktime"], "source_wallet":50 * COIN - COIN - prev["deposit_fee"], "vault_input":prev["vault_outpoint"],
          "vault_before":COIN, "actions":[], "scores":[]}
     save(out, r)
     return r

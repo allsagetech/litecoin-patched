@@ -44,8 +44,12 @@ def prepare(source, out):
             prior["final"]["vault"] == VAULT, "Expected the completed dual withdrawal run")
     require((src / "signet/debug.log").read_text().rstrip().endswith("Shutdown: done"), "Stop source first")
     config = (src / "litecoin.conf").read_text()
+    clock = prior.get("node_mocktime")
+    if clock is None:  # Older dual-exit reports stored it only in the node configuration.
+        clock, = [int(line.split("=", 1)[1]) for line in config.splitlines() if line.startswith("mocktime=")]
+    require(type(clock) is int and clock > 0, "Expected a private rehearsal clock")
     require(config.splitlines() == ["signet=1", "networkactive=0", "listen=0", "dnsseed=0", "discover=0",
-            "listenonion=0", "disablewallet=0", "mocktime=1798415835", "assumevalid=0", "[signet]",
+            "listenonion=0", "disablewallet=0", f"mocktime={clock}", "assumevalid=0", "[signet]",
             "connect=0", "signetlegacy=1", "signetchallenge=" + CHALLENGE,
             "lip007registration=" + scope["registration"]], "Wrong private Signet configuration")
     out.mkdir(parents=True, mode=0o700)
@@ -55,7 +59,8 @@ def prepare(source, out):
     require([f.name for f in (out / "B").iterdir()] == ["litecoin.conf"], "New node is not empty")
     r = {"scope":scope, "units":"litoshis", "ports":free_ports(), "expected":prior["final"]["tip"],
          "initial_vault":prior["final"]["outpoint"], "others":prior["others"], "miners":prior["miners"],
-         "payout":prior["payment"]["txid"], "spends":prior["spends"], "checkpoints":[], "clock":1798415835}
+         "payout":prior["payment"]["txid"], "spends":prior["spends"], "checkpoints":[],
+         "node_mocktime":clock, "clock":clock}
     save(out, r)
     return r
 
@@ -454,7 +459,7 @@ def voting(a,b,r,out):
 
 def approve(bindir,out,r):
     # Give the local clocks headroom for the accelerated 52,600-block vote.
-    r["clock"] = 1798424635
+    r["clock"] = max(r["node_mocktime"] + 8800, int(time.time()))
     save(out,r)
     with node(bindir,out,r,"A") as a, node(bindir,out,r,"B") as b:
         connect(a,b,r)

@@ -398,6 +398,7 @@ public:
             peg.nTimeout = 0;
             peg.nStartHeight = consensus.nMinerConfirmationWindow;
             peg.nTimeoutHeight = Consensus::BIP9Deployment::NO_TIMEOUT;
+            m_lip007_test_profile = true;
         }
 
         // Message start is defined as the first 4 bytes of the sha256d of the block script.
@@ -457,7 +458,8 @@ public:
 class CRegTestParams : public CChainParams {
 public:
     explicit CRegTestParams(const ArgsManager& args) {
-        strNetworkID =  CBaseChainParams::REGTEST;
+        strNetworkID = CBaseChainParams::REGTEST;
+        m_lip007_test_profile = true;
         consensus.signet_blocks = false;
         consensus.signet_challenge.clear();
         consensus.nSubsidyHalvingInterval = 150;
@@ -631,6 +633,7 @@ void CRegTestParams::UpdateActivationParametersFromArgs(const ArgsManager& args)
         }
         bool found = false;
         for (int j=0; j < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; ++j) {
+            // Regtest keeps its explicit fixed-height peg, never a second activation path.
             if (j != Consensus::DEPLOYMENT_LIP005 && vDeploymentParams[0] == VersionBitsDeploymentInfo[j].name) {
                 UpdateVersionBitsParameters(Consensus::DeploymentPos(j), nStartTime, nTimeout, nStartHeight, nTimeoutHeight);
                 found = true;

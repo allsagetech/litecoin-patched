@@ -4,6 +4,7 @@
 """Validate the v3 registration, voting and funded treasury with unmodified windows."""
 
 import hashlib
+import json
 from decimal import Decimal
 from pathlib import Path
 
@@ -448,6 +449,33 @@ class LIP005EscrowTest(LitecoinTestFramework):
             state = node.getlip005registration(reg, paid.hash)
             assert_equal(state["vaultbalance"], amount)
             assert_equal(state["outpoint"], {"txid": txid, "vout": 0})
+
+        self.log.info("Reclassify the same confirmed payment when the deployment changes")
+        receiver.syncwithvalidationinterfacequeue()
+        original, = receiver.listlip005deposits(reg)["deposits"]
+        assert_equal((original["txid"], original["status"], original["amount"]), (txid, "confirmed", amount))
+
+        def rebuild(activation):
+            args = [arg for arg in self.extra_args[0] if not arg.startswith("-lip005height=")]
+            self.restart_node(0, extra_args=[*args, "-reindex-chainstate", f"-lip005height={activation}"])
+            self.wait_until(lambda: receiver.getbestblockhash() == paid.hash, timeout=90)
+            if self.default_wallet_name not in receiver.listwallets():
+                receiver.loadwallet(self.default_wallet_name)
+            receiver.syncwithvalidationinterfacequeue()
+            assert_equal(receiver.gettransaction(txid)["blockhash"], paid.hash)
+
+        # The locator and transaction stay the same. Neither loading the wallet
+        # nor a subsequent full rescan should label a pre-activation payment.
+        rebuild(9000)
+        assert_equal(receiver.getlip005info()["slots"], [None] * 256)
+        assert_equal(receiver.listlip005deposits(reg)["deposits"], [])
+        receiver.rescanblockchain(0)
+        assert_equal(receiver.gettransaction(txid)["confirmations"], 1)
+        assert_equal(receiver.listlip005deposits(reg)["deposits"], [])
+
+        rebuild(1)
+        assert_equal(receiver.getlip005registration(reg, paid.hash)["vaultbalance"], amount)
+        assert_equal(receiver.listlip005deposits(reg)["deposits"], [original])
 
     def vote_to_retire(self, registration):
         node = self.nodes[0]
@@ -1027,6 +1055,16 @@ class LIP005EscrowTest(LitecoinTestFramework):
         if self.options.account_boundaries:
             from test_framework.lip005_wallet_cases import check_p2wsh_topup
             check_p2wsh_topup(self, reg, program, second_id)
+            if self.options.nocleanup:
+                # Pin both live tips before shutdown. A benchmark run with an
+                # early mock clock must not silently validate a shorter prefix.
+                side = miner.getlip007info(scope)
+                stats = miner.gettxoutsetinfo()
+                assert_equal(stats["bestblock"], side["tips"]["litecoin"])
+                vault = miner.getlip005registration(reg, stats["bestblock"])
+                capture = dict(sidechain=side, chainwork=miner.getblockchaininfo()["chainwork"],
+                               utxo=stats["hash_serialized_2"], vault=vault["outpoint"], balance=vault["vaultbalance"])
+                (Path(miner.datadir) / "lip007-replay.json").write_text(json.dumps(capture) + "\n", encoding="utf-8")
         if short_run:
             shared = self.check_shared_history(reg, program, second_id, external)
             self.check_exact_topups(reg, program, shared)

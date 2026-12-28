@@ -43,8 +43,14 @@ def node(bindir, data, profile="private"):
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
     common = ["-signet", f"-datadir={data}", f"-rpcport={port}"]
+    if profile == "private":
+        # The first 61,340 blocks advance median time by about 10,224 seconds.
+        # Leave room for that history before the two-node relay uses wall time.
+        node_clock = [f"-mocktime={int(time.time()) - 3 * 3600}"]
+    else:
+        node_clock = []
     with (data / "process.log").open("a") as log:
-        proc = subprocess.Popen([bindir / "litecoind", *common, "-printtoconsole=0",
+        proc = subprocess.Popen([bindir / "litecoind", *common, *node_clock, "-printtoconsole=0",
                                  "-rpcbind=127.0.0.1", "-rpcallowip=127.0.0.1"],
                                 stdout=log, stderr=log)
         def rpc(method, *args, expect_error=None):
