@@ -3,6 +3,7 @@
 import struct
 from urllib.parse import urlsplit
 
+from evm_issuance import PREMINE, PREMINE_RECIPIENT, issued, subsidy
 from evm_recovery_checks import _job, _share
 from rehearse_bip8 import require
 from rehearse_peg import RESERVATION, initialize, registration, running
@@ -70,13 +71,13 @@ def _check_archive(receiver, node, expected):
 
 def _check_unspent(state, height):
     require(state["eligible"] and state["evm_height"] == state["replayed"] == height and
-            state["premine_balance_atoms"] == str(37_500_000 * 10**18) and state["premine_nonce"] == 0 and
-            state["issued_atoms"] == str((37_500_000 + 25 * height) * 10**18), state)
+            state["premine_balance_atoms"] == str(PREMINE) and state["premine_nonce"] == 0 and
+            state["issued_atoms"] == str(issued(height)), state)
 
 
 def _allocation_replay(path, peer, report, history, leader, reopen, activate, sibling):
     profile = report["profile"]
-    require(profile["premine_recipient"] == "2e852519888fe0722510a2afc60c0630ca6a78ed" and
+    require(profile["premine_recipient"] == PREMINE_RECIPIENT and
             "premine_spend" not in report, "Expected the configured allocation without a fixture transfer")
     require(sibling is not None and _identifier(sibling) != _identifier(history["blocks"][0]),
             "Missing independent first block")
@@ -93,7 +94,7 @@ def _allocation_replay(path, peer, report, history, leader, reopen, activate, si
         _check_unspent(first, 1)
         require(first["lip007_id"] == _identifier(sibling) and first["committed"]["hash"] == history["activation"] and
                 not first["receipts"] and first["vault"] == first["token_supply"] == 0 and
-                first["reward_queue"]["total_atoms"] == str(25 * 10**18), first)
+                first["reward_queue"]["total_atoms"] == str(subsidy(1)), first)
         require(fresh(peer, "sync", history=alternate) == first, "Duplicate proof changed allocation or subsidy")
     with reopen(path, main_sequence=False) as cold:
         activate(peer, cold, report)

@@ -3,6 +3,7 @@
 import hashlib
 import struct
 
+from evm_issuance import MATURITY, subsidy
 from rehearse_bip8 import require
 from rehearse_peg import RESERVATION, THRESHOLD, VOTING_WINDOW, address, mine, registration
 from test_framework.messages import COIN, hash256
@@ -16,7 +17,7 @@ def _internal(rpc, evm, report):
     require(result["replayed"] == 103 and result["creation"] != result["call"] and
             result["miner"] == report["at_24"]["evm"]["producer"] and
             int(result["contract_atoms"]) == 6 and int(result["recipient_atoms"]) == 7 and
-            int(result["owner_before_atoms"]) + 25 * 10**18 - int(result["owner_after_atoms"]) ==
+            int(result["owner_before_atoms"]) + subsidy(result["replayed"] - MATURITY) - int(result["owner_after_atoms"]) ==
             int(result["miner_after_atoms"]) - int(result["miner_before_atoms"]) ==
             int(fees["base_fee_atoms"]) + int(fees["priority_fee_atoms"]) ==
             int(fees["producer_credit_atoms"]) == int(fees["charged_atoms"]) == charged > 0, result)

@@ -9,6 +9,7 @@ import subprocess
 import time
 from urllib.parse import urlsplit
 
+from evm_issuance import ATOMS, HALVINGS, INTERVAL, MATURITY, PREMINE, PREMINE_RECIPIENT, issued, subsidy
 from rehearse_bip8 import require
 from rehearse_evm import check_native, program, register
 from rehearse_lip007 import MINIMUM, WINDOW
@@ -17,14 +18,8 @@ from test_framework.authproxy import JSONRPCException
 from test_framework.messages import hash256
 from test_framework.util import PortSeed, assert_raises_rpc_error, get_rpc_proxy, rpc_url
 
-# The daemon exercises the updated V3 draft. Keep its expected economics
-# independent of the older standalone rehearsal executable's fixtures.
 PRIVATE_GENESIS = "5557c281d5f0f394bd38c9c4c6bd641d2920ffae34a3c7713da43eb2ce80a4aa"
-ATOMS = 10**18
-PREMINE = 3_750_000_000 * ATOMS
-INTERVAL = 3_000_000
-REWARDS = (2_500 * ATOMS, 1_250 * ATOMS, 625 * ATOMS, 625 * ATOMS // 2)
-ALLOCATION = "0x2e852519888fe0722510a2afc60c0630ca6a78ed"
+ALLOCATION = "0x" + PREMINE_RECIPIENT
 FOUNDATION = "0x99b7484ff492e6afa36621030efec61f0fe12ee6"
 FEE_MINER = "0x" + "12" * 20
 OTHER = "0x" + "34" * 20
@@ -131,19 +126,6 @@ def balance(evm, owner, height="latest"):
     return int(evm.eth_getBalance(owner, height), 16)
 
 
-def subsidy(height):
-    return REWARDS[min((height - 1) // INTERVAL, len(REWARDS) - 1)] if height else 0
-
-
-def issued(height):
-    total = PREMINE
-    for reward in REWARDS[:-1]:
-        paid = min(height, INTERVAL)
-        total += paid * reward
-        height -= paid
-    return total + height * REWARDS[-1]
-
-
 def verify(rpc, evm):
     status = evm.litedriveevm_getInfo()
     state = evm.litedriveevm_privateinfo()
@@ -161,17 +143,17 @@ def verify(rpc, evm):
             status["premine_drive"] * ATOMS == PREMINE and balance(evm, ALLOCATION, "0x0") == PREMINE and
             balance(evm, ALLOCATION) == PREMINE, "Wrong V3 identity or genesis allocation")
     require(status["perpetual_subsidy"] and status["block_subsidy_height"] == height + 1 and
-            status["halving_interval_blocks"] == INTERVAL and status["subsidy_halvings"] == 3 and
+            status["halving_interval_blocks"] == INTERVAL and status["subsidy_halvings"] == HALVINGS and
             status["block_subsidy_drive"] * ATOMS == int(status["block_subsidy_drive_atoms"]) == subsidy(height + 1)
             and int(state["issued"], 16) == issued(height), "Wrong DRIVE subsidy or gross issuance")
-    require(status["producer_reward_maturity_blocks"] == 100 and status["miner_fee_share_bps"] == 10000 and
+    require(status["producer_reward_maturity_blocks"] == MATURITY and status["miner_fee_share_bps"] == 10000 and
             status["foundation_subsidy_share_bps"] == 0 and status["foundation_evm_address"] == "" and
-            balance(evm, FOUNDATION) == 0 and state["immature"] == min(100, height),
+            balance(evm, FOUNDATION) == 0 and state["immature"] == min(MATURITY, height),
             "DRIVE maturity or miner accounting changed")
     # Heights 2..100 pay OTHER. The first miner spent their matured block
     # reward at 101, and the later fee miner's subsidy remains immature.
     if 101 <= height <= 200:
-        require(balance(evm, OTHER) == issued(height - 100) - issued(1), "Wrong matured miner balance")
+        require(balance(evm, OTHER) == issued(height - MATURITY) - issued(1), "Wrong matured miner balance")
     return status, state
 
 

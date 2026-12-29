@@ -8,6 +8,7 @@ from pathlib import Path
 import struct
 import subprocess
 
+from evm_issuance import ATOMS, HALVINGS, INITIAL_SUBSIDY, INTERVAL, MATURITY, PREMINE, PREMINE_RECIPIENT, issued, subsidy
 from rehearse_bip8 import require
 from rehearse_lip007 import MINIMUM, SLOT as NATIVE_SLOT, WINDOW
 from rehearse_peg import DEPOSIT_FEE, NET, RESERVATION, SHARE, THRESHOLD, VOTE_CHECKPOINTS, VOTING_WINDOW, WALLET
@@ -20,10 +21,7 @@ from test_framework.util import assert_raises_rpc_error
 
 SLOT = 8
 GWEI = 10**9
-PREMINE = 37_500_000 * 10**18
-PREMINE_RECIPIENT = bytes.fromhex("2e852519888fe0722510A2Afc60C0630Ca6A78ed").hex()
 SPEND_FIXTURE_RECIPIENT = "acd4fb2e5246cfe90f41e9be507b559d0991867c"
-SUBSIDY = 25 * 10**18  # DRIVE atoms, never LTC
 TARGET = 2**255 - 1
 
 
@@ -42,10 +40,12 @@ def check_profile(profile, *, spend_fixture=False):
     root = profile["genesis_state_root"]
     require(len(bytes.fromhex(recipient)) == 20 and recipient not in ("00" * 20, profile["owner"], profile["token"])
             and len(bytes.fromhex(root)) == 32 and int(root, 16), "Missing dedicated private premine")
-    expected = {b"LiteDrive-EVM-LIP007-private-issuance-v3", b"lip007=1", b"drivefees=miner100", b"subsidy=25",
-                b"premine=37500000", b"vesting=none", b"schedule=perpetual", b"closed_subsidy=0",
+    expected = {b"LiteDrive-EVM-LIP007-private-issuance-v3", b"lip007=1", b"drivefees=miner100",
+                b"premine=%d" % (PREMINE // ATOMS), b"vesting=none", b"initial_subsidy=%d" % (INITIAL_SUBSIDY // ATOMS),
+                b"halving_interval=%d" % INTERVAL, b"halvings=%d" % HALVINGS, b"first_paid_height=1",
+                b"schedule=halvings-permanent-tail", b"closed_subsidy=0",
                 b"premine_recipient=" + recipient.encode(), b"genesis_state_root=" + root.encode(),
-                b"producer=100", b"foundation=0", b"subsidy_maturity=100"}
+                b"producer=100", b"foundation=0", b"subsidy_maturity=%d" % MATURITY}
     require(expected <= set(manifest.split()), "Wrong LiteDrive profile")
     require(profile["rules"] == rules.hex() and profile["genesis"] == hash256(b"LIP7/genesis" + rules).hex(),
             "LiteDrive rules or genesis commitment mismatch")
@@ -101,7 +101,7 @@ def check_issuance(report, state):
         # The retirement request at 104 was the last rewarding block.
         require(height >= 105, "Premature closure")
         height = report["retirement"]["proposal"]["evm_height"]
-    require(state["issued_atoms"] == str(PREMINE + height * SUBSIDY) and
+    require(state["issued_atoms"] == str(issued(height)) and
             state["premine_balance_atoms"] == str(PREMINE) and state["premine_nonce"] == 0,
             "Premine or cumulative DRIVE issuance changed")
     if height == 0:
@@ -119,7 +119,7 @@ def check_premine(rpc, evm, report):
                 "Wrong allocation or unexpected transaction in the private genesis")
         require(evm(rpc, "state") == genesis, "Checking the allocation changed the ledger")
         report["premine_allocation"] = allocation
-        print("Verified 37,500,000 DRIVE at 0x" + allocation["recipient"] + " with nonce zero", flush=True)
+        print(f"Verified {PREMINE // ATOMS:,} DRIVE at 0x{allocation['recipient']} with nonce zero", flush=True)
         return
 
     # The signed transfer runs only in the independently registered fixture.
@@ -131,11 +131,11 @@ def check_premine(rpc, evm, report):
             spend["genesis_root"] == genesis["state_root"] != spend["state_root"] and
             spend["before_atoms"] == str(PREMINE) and spend["after_atoms"] == "0" and
             spend["destination_atoms"] == str(PREMINE - cost) and spend["miner_atoms"] == str(cost) and
-            spend["total_issued_atoms"] == str(PREMINE + SUBSIDY) and spend["token_supply"] == 0 and
+            spend["total_issued_atoms"] == str(issued(1)) and spend["token_supply"] == 0 and
             spend["unlock_height"] == 101, spend)
     require(fees["base_fee_atoms"] == fees["priority_fee_atoms"] == str(cost // 2) and
             fees["producer_credit_atoms"] == fees["sender_debit_atoms"] == fees["charged_atoms"] == str(cost) and
-            fees["miner_subsidy_atoms"] == fees["subsidy_atoms"] == str(SUBSIDY) and
+            fees["miner_subsidy_atoms"] == fees["subsidy_atoms"] == str(subsidy(1)) and
             fees["foundation_subsidy_atoms"] == "0" and fees["balance_deltas_checked"], fees)
 
     wire = bytes.fromhex(spend["wire"])
@@ -154,7 +154,7 @@ def check_premine(rpc, evm, report):
             int.from_bytes(work_hash(header, 1), "little") <= TARGET, "Invalid premine spend proof")
     require(evm(rpc, "state") == genesis, "Premine test branch leaked into the peg trial")
     report["premine_spend"] = spend
-    print("Spent the full 37,500,000 DRIVE at height 1 including gas. Vault remained empty", flush=True)
+    print(f"Spent the full {PREMINE // ATOMS:,} DRIVE at height 1 including gas. Vault remained empty", flush=True)
 
 
 def check_proof(report, job, reply, ref):
@@ -225,7 +225,7 @@ def check_fees(report, state):
     require(1 <= height <= 106 and state["replayed"] == height, "Incomplete EVM proof replay")
     if state["lip007_id"] == report.get("rival", {}).get("id"):
         require(height == 103 and state["state_root"] == report["rival"]["root"] and not state["receipts"] and
-                state["fees"]["miner_subsidy_atoms"] == str(SUBSIDY) and state["fees"]["charged_atoms"] == "0",
+                state["fees"]["miner_subsidy_atoms"] == str(subsidy(height)) and state["fees"]["charged_atoms"] == "0",
                 "Unmatched sibling changed during replay")
         return
     proof = report["proofs"][height - 1]
@@ -250,17 +250,18 @@ def check_fees(report, state):
         base -= base * (15_000_000 - used) // 15_000_000 // 8
     require(proof.setdefault("gas_used", gas) == gas and fees["balance_deltas_checked"], "Changed gas or balances")
     priority = min(GWEI, 2 * GWEI - base)
-    subsidy = 0 if state["committed"]["phase"] == "closed" else SUBSIDY
+    reward = 0 if state["committed"]["phase"] == "closed" else subsidy(height)
     charged = gas * (base + priority)
     require(fees["foundation_balance_before_atoms"] == fees["foundation_balance_after_atoms"],
             "Unexpected foundation payment")
-    mature = report["proofs"][height - 101]["miner"] if height > 100 else None
+    earned_at = height - MATURITY
+    mature = report["proofs"][earned_at - 1]["miner"] if earned_at > 0 else None
     expected = {
         "base_fee_atoms": gas * base, "priority_fee_atoms": gas * priority, "charged_atoms": charged,
         "producer_credit_atoms": charged, "sender_debit_atoms": charged,
-        "subsidy_atoms": subsidy, "miner_subsidy_atoms": subsidy, "foundation_subsidy_atoms": 0,
-        "producer_matured_atoms": SUBSIDY if mature == proof["miner"] else 0,
-        "sender_matured_atoms": SUBSIDY if paid and mature == report["profile"]["program"] else 0,
+        "subsidy_atoms": reward, "miner_subsidy_atoms": reward, "foundation_subsidy_atoms": 0,
+        "producer_matured_atoms": subsidy(earned_at) if mature == proof["miner"] else 0,
+        "sender_matured_atoms": subsidy(earned_at) if paid and mature == report["profile"]["program"] else 0,
     }
     require(all(fees[key] == str(value) for key, value in expected.items()), (height, fees, expected))
 
@@ -628,7 +629,8 @@ def check_rewards(rpc, evm, report):
                 int(transfer["value_atoms"]) > 0 and transfer["height"] == 104 - mode and
                 int(transfer["before_atoms"]) - int(transfer["after_atoms"]) == earned and
                 transfer["producer"] != row["producer"] and transfer["gas_used"] == 21000, row)
-        require(row["early_rejected"] and matured["height"] == 201 + mode and int(matured["value_atoms"]) == SUBSIDY and
+        require(row["early_rejected"] and matured["height"] == 201 + mode and
+                int(matured["value_atoms"]) == subsidy(matured["height"] - MATURITY) and
                 matured["producer"] == row["producer"] and int(matured["fee_atoms"]) > 0 and
                 matured["before_atoms"] == matured["after_atoms"] and matured["gas_used"] == 21000, row)
     mixed = result["mixed"]
@@ -857,10 +859,12 @@ def retire(rpc, evm, out, report):
             closed["token_supply"] == closed["token_reserved"] == closed["pending"] == 0 and
             not closed["receipts"] and closed["fees"]["subsidy_atoms"] == "0", closed)
     queue = closed["reward_queue"]
-    require(queue == {"count": 99, "first_unlock": 106, "last_unlock": 204, "total_atoms": str(99 * SUBSIDY)}, queue)
+    # Block 105 closes the slot. Rewards from blocks 6 through 104 are still queued.
+    require(queue == {"count": 99, "first_unlock": 106, "last_unlock": 204,
+                      "total_atoms": str(issued(104) - issued(5))}, queue)
     drain = final["closed_rewards"] = evm(rpc, "closed_rewards")
     require(drain == {"height": 204, "matured": 99, "total_atoms": queue["total_atoms"],
-                      "issued_atoms": str(PREMINE + 104 * SUBSIDY), "unchanged_issuance": True} and
+                      "issued_atoms": str(issued(104)), "unchanged_issuance": True} and
             evm(rpc, "state") == closed, drain)
     print("Retirement paid the remainder and all 99 prior subsidies matured on an empty test branch", flush=True)
     save(out, report)

@@ -266,19 +266,29 @@ copies it and creates its own wallet. Keep the source node stopped and use
 a new output directory for each run. The EVM test process runs locally
 without peer connections. The lifecycle run restarts both processes.
 
-Use a helper whose history reader and vault replay agree with the parent
-on 34,560 approvals and a 46,080-block window. Older LiteDrive binaries
-that enforce the previous voting parameters need matching changes in
-`evm_drivechain/history.cpp` and `evm_drivechain/vault.cpp` before rebuilding.
-The helper and the private daemon have distinct DRIVE test profiles.
-These scripts do not change the issuance rules of either profile.
+Build both helpers from the same LiteDrive Core checkout. The history reader
+and vault replay must require a score of 34,560 in 46,080 Litecoin blocks.
+The [DRIVE schedule](contrib/signet/evm_issuance.py) applies only to the
+slot 8 EVM profile. The LTC vault stays backed one-for-one.
+
+The premine is 3,750,000,000 DRIVE. The first 3,000,000 paying blocks earn
+2,500 DRIVE each. The subsidy then halves every 3,000,000 blocks to 1,250,
+625 and finally 312.5 DRIVE. The last rate continues while the slot is open.
+Miners receive all transaction fees and the entire subsidy, with no foundation
+share. Subsidies mature after 100 EVM blocks. Closing the slot stops new
+issuance while previously earned rewards continue to mature.
+
+The private chain exercises the first reward period. The offline checks cover
+the later halving boundaries and the permanent rate.
 
 Set `ld` to the configured LiteDrive build root. Follow the instructions
 in its `doc/evm-drivechain.md` for compiling VaultedLTC into
 `$base/vault.hex` with the pinned compiler. From the Litecoin source root run
 
 ```bash
-make -C "$ld/src" test/evm_signet_rehearsal
+make -C "$ld/src" test/evm_signet_rehearsal test/litedrived_bip8
+python3 -B contrib/signet/test_evm_issuance.py
+"$ld/src/test/evm_signet_rehearsal" --test-fee-accounting
 python3 -B contrib/signet/rehearse_evm.py \
   --bindir "$bin" --source "$base/vote" --output "$base/evm" \
   --evm-binary "$ld/src/test/evm_signet_rehearsal" --runtime "$base/vault.hex"
@@ -336,15 +346,13 @@ reservation is released and the shared request stays covered.
 
 ### Standalone EVM daemon
 
-For [rehearse_evm_daemon.py](contrib/signet/rehearse_evm_daemon.py), point
-`ld_daemon` at a LiteDrive test build that provides `test/litedrived_bip8`
-with the same withdrawal rules. This executable uses the separate private
-halving profile. The script mines 101 blocks before attaching Litecoin,
+[rehearse_evm_daemon.py](contrib/signet/rehearse_evm_daemon.py) uses
+the same DRIVE schedule. It mines 101 blocks before attaching Litecoin,
 continues mining through the registration vote and checks the claim,
 balances, transaction fees, rollback and restart.
 
 ```bash
 python3 -B contrib/signet/rehearse_evm_daemon.py \
   --bindir "$bin" --source "$base/vote" --output "$base/evm-daemon" \
-  --evm-binary "$ld_daemon/src/test/litedrived_bip8" --runtime "$base/vault.hex"
+  --evm-binary "$ld/src/test/litedrived_bip8" --runtime "$base/vault.hex"
 ```
