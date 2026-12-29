@@ -8,8 +8,8 @@ import shutil
 import struct
 
 from rehearse_peg import (
-    CHALLENGE, COIN, CScript, OP_RETURN, THRESHOLD, WALLET, address, check_balance,
-    hash256, mine, registration, require, running, save, side, vote,
+    CHALLENGE, COIN, CScript, OP_RETURN, WALLET, address, check_balance,
+    check_voting_profile, hash256, mine, registration, require, running, save, side, vote,
 )
 from rehearse_reward import confirm, key_program
 from test_framework.lip007 import check_owned_payout
@@ -96,7 +96,7 @@ def before_payment(rpc, r, tips):
 def submit_requests(rpc, out, r):
     scope = r["scope"]
     require(rpc.listwallets() == [WALLET] and rpc.getlip007info(scope) == r["start"], "Unexpected initial state")
-    require(rpc.getlip005info()["parameters"]["approvalscore"] == THRESHOLD, "Wrong voting profile")
+    check_voting_profile(rpc.getlip005info()["parameters"])
     source = wallet(rpc, WALLET)
     keys = [key_program(source.getaddressinfo(a)) for a in source.getaddressesbylabel("")]
     control = key_program(address(source))

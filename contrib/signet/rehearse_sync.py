@@ -381,7 +381,8 @@ def live(bindir,out,r):
             exchange(a,b,r,out,keys)
         outage(a,bindir,out,r)
 
-from rehearse_peg import CScript, OP_RETURN, THRESHOLD, hash256
+from rehearse_peg import (CScript, OP_RETURN, VOTE_CHECKPOINTS, VOTE_CLOCK_STEP, check_vote,
+                          check_voting_profile, hash256)
 from test_framework.lip007 import check_owned_payout
 import struct
 
@@ -433,9 +434,8 @@ def voting(a,b,r,out):
         require(a.getbestblockhash()==b.getbestblockhash() and a.getblockcount()==height+score, "Vote tip mismatch")
         tip = a.getbestblockhash()
         bundle = a.getlip005bundle(reg,bid,tip)
-        require(bundle == b.getlip005bundle(reg,bid,tip) and bundle["score"]==score, "Vote mismatch")
-        approved = score==THRESHOLD
-        require(bundle["approvedheight"]==(height+score if approved else None), "Incorrect approval height")
+        require(bundle == b.getlip005bundle(reg,bid,tip), "Vote mismatch")
+        approved = check_vote(bundle, height, score)
         for n in (a,b):
             require(registration(n,r["scope"])["authorized"]==(bid if approved else None), "Authorization mismatch")
         r["scores"].append({"height":height+score,"score":score,"authorized":approved,"mined_by":mined,"hash":tip})
@@ -443,7 +443,7 @@ def voting(a,b,r,out):
         save(out,r)
     score = a.getblockcount()-height
     compare_score(score, "start")
-    for i,goal in enumerate([1,100,1000,*range(5000,THRESHOLD,5000),THRESHOLD-1,THRESHOLD]):
+    for i,goal in enumerate(VOTE_CHECKPOINTS):
         if goal <= score:
             continue
         producer,peer,name = (b,a,"B") if i%2==0 else (a,b,"A")
@@ -458,12 +458,14 @@ def voting(a,b,r,out):
 
 
 def approve(bindir,out,r):
-    # Give the local clocks headroom for the accelerated 52,600-block vote.
-    r["clock"] = max(r["node_mocktime"] + 8800, int(time.time()))
+    # Give both nodes headroom for the accelerated vote.
+    r["clock"] = max(r["node_mocktime"] + VOTE_CLOCK_STEP, int(time.time()))
     save(out,r)
     with node(bindir,out,r,"A") as a, node(bindir,out,r,"B") as b:
         connect(a,b,r)
         catch_up(a,b,r["scope"],"pre-vote")
+        for peer in (a, b):
+            check_voting_profile(peer.getlip005info()["parameters"])
         proposal(a,b,r,out)
         voting(a,b,r,out)
 

@@ -95,6 +95,14 @@ struct LIP005RPCSetup : TestChain100Setup {
     }
 };
 
+struct LIP005PrivateSignetSetup : TestingSetup {
+    LIP005PrivateSignetSetup()
+        : TestingSetup{CBaseChainParams::SIGNET, {"-signetlegacy=1", "-signetchallenge=0b4c49503030352d42495038", "-rpcdoccheck=1"}}
+    {
+        if (RPCIsInWarmup(nullptr)) SetRPCWarmupFinished();
+    }
+};
+
 bool Recovering(const UniValue& error) { return error["code"].getInt<int>() == RPC_IN_WARMUP; }
 bool DatabaseError(const UniValue& error) { return error["code"].getInt<int>() == RPC_DATABASE_ERROR; }
 bool FundingError(const UniValue& error) { return error["code"].getInt<int>() == RPC_VERIFY_ERROR; }
@@ -123,6 +131,72 @@ BOOST_AUTO_TEST_CASE(nullable_cli_hex)
     BOOST_CHECK(RPCConvertNamedValues("createlip005deposit", {"change=null"})["change"].isNull());
     BOOST_CHECK_EQUAL(RPCConvertNamedValues("createlip005deposit", {"change=" + script})["change"].get_str(), script);
     BOOST_CHECK_EQUAL(RPCConvertValues("getlip005registration", {"null", "tip"})[0].get_str(), "null");
+}
+
+BOOST_AUTO_TEST_CASE(private_history_export_rejects_regtest)
+{
+    // An active LIP005 deployment alone must not enable the file exporter.
+    Install();
+    BOOST_REQUIRE(Call("getlip005info", {})["nextactive"].get_bool());
+    BOOST_CHECK_EXCEPTION(Call("getlip005signetanchors", {tip}), UniValue,
+                          [](const UniValue& error) {
+                              return error["code"].getInt<int>() == RPC_METHOD_NOT_FOUND;
+                          });
+    BOOST_CHECK_EXCEPTION(Call("dumplip005history", {HexStr(id), reg.activation.GetHex(), tip}),
+                          UniValue, [](const UniValue& error) {
+                              return error["code"].getInt<int>() == RPC_METHOD_NOT_FOUND &&
+                                  error["message"].get_str() == "LIP005 history export requires private BIP8 Signet";
+                          });
+    BOOST_CHECK_EXCEPTION(Call("testlip007evmwork", {R"({"blocks":[]})"}), UniValue,
+                          [](const UniValue& error) {
+                              return error["code"].getInt<int>() == RPC_METHOD_NOT_FOUND &&
+                                  error["message"].get_str() == "LIP007 EVM work requires private BIP8 Signet";
+                          });
+}
+
+BOOST_FIXTURE_TEST_CASE(private_signet_anchors_pin_validated_ancestry, LIP005PrivateSignetSetup)
+{
+    const auto anchors = [&](const std::string& tip) {
+        JSONRPCRequest request;
+        request.context = &m_node;
+        request.strMethod = "getlip005signetanchors";
+        request.params = RPCConvertValues(request.strMethod, {tip});
+        return tableRPC.execute(request);
+    };
+    const auto stale = [](const UniValue& error) {
+        return error["code"].getInt<int>() == RPC_VERIFY_ERROR && error["message"].get_str() == "Stale Litecoin tip";
+    };
+    const auto genesis = m_node.chainman->GetConsensus().hashGenesisBlock.GetHex();
+    const auto initial = anchors(genesis);
+    BOOST_REQUIRE_EQUAL(initial.size(), 1U);
+    BOOST_CHECK_EQUAL(initial[0].get_str(), genesis);
+
+    const CScript payout{CScript{} << OP_TRUE};
+    MineToHeight(m_node, payout, 3);
+    BOOST_CHECK_EXCEPTION(anchors(genesis), UniValue, stale);
+    const auto tip = WITH_LOCK(cs_main, return m_node.chainman->ActiveTip()->GetBlockHash().GetHex());
+    const auto hashes = anchors(tip);
+    BOOST_REQUIRE_EQUAL(hashes.size(), 4U);
+    {
+        LOCK(cs_main);
+        for (int h = 0; h <= 3; ++h) {
+            BOOST_CHECK_EQUAL(hashes[h].get_str(), m_node.chainman->ActiveChain()[h]->GetBlockHash().GetHex());
+        }
+    }
+
+    // The request must not hold cs_main while serializing or return the
+    // previous branch as current when a block connects during that work.
+    bool advanced{false};
+    m_node.rpc_interruption_point = [&] {
+        AssertLockNotHeld(cs_main);
+        if (!advanced) {
+            advanced = true;
+            MineBlock(m_node, payout);
+        }
+    };
+    BOOST_CHECK_EXCEPTION(anchors(tip), UniValue, stale);
+    m_node.rpc_interruption_point = [] {};
+    BOOST_CHECK(advanced);
 }
 
 BOOST_AUTO_TEST_CASE(history_and_wallet_cli_arguments)
@@ -191,6 +265,51 @@ BOOST_AUTO_TEST_CASE(history_records_approval_rival_failure_and_expiry)
     BOOST_REQUIRE_EQUAL(expired["blocks"][0]["events"].size(), 1U);
     BOOST_CHECK_EQUAL(expired["blocks"][0]["events"][0]["type"].get_str(), "expired");
     BOOST_CHECK_EQUAL(expired["blocks"][0]["vaultbalance"].getInt<int>(), 5000);
+}
+
+BOOST_AUTO_TEST_CASE(history_closure_and_immediate_slot_reuse)
+{
+    // At the end of the first empty retiring block the old ID is released.
+    // Reopen with the very same script to ensure only the origin separates them.
+    reg.status = lip005::Status::RETIRING;
+    Install();
+    auto& manager = *m_node.chainman;
+    MineBlock(m_node, p2wpkh);
+    const auto closure = WITH_LOCK(cs_main, return manager.ActiveTip()->GetBlockHash());
+    lip005::UndoRecord undo;
+    {
+        LOCK(cs_main);
+        BOOST_REQUIRE(manager.ActiveChainstate().CoinsTip().GetLIP005Undo(closure, undo));
+    }
+    BOOST_REQUIRE(undo.checksum == undo.Checksum(closure));
+    BOOST_REQUIRE(undo.undo.removed.count(id));
+    BOOST_CHECK(undo.undo.removed.at(id).status == lip005::Status::RETIRING);
+    BOOST_CHECK(undo.undo.removed.at(id).activation == reg.activation);
+    BOOST_CHECK(Call("getlip005info", {})["slots"][reg.proposal.slot].isNull());
+
+    node::LIP005Job job;
+    job.tip = closure;
+    job.scripts.push_back(lip005::EncodeScript(reg.proposal));
+    node::BlockAssembler assembler{manager.ActiveChainstate(), m_node.mempool.get()};
+    auto block = std::make_shared<CBlock>(assembler.CreateNewBlock(p2wpkh, &job)->block);
+    block->hashMerkleRoot = BlockMerkleRoot(*block);
+    while (!CheckProofOfWork(block->GetPoWHash(), block->nBits, manager.GetConsensus())) ++block->nNonce;
+    BOOST_REQUIRE(manager.ProcessNewBlock(block, true, true, nullptr));
+    const auto successor = Call("getlip005info", {})["slots"][reg.proposal.slot].get_str();
+    BOOST_REQUIRE_NE(successor, HexStr(id));
+    const auto old_page = Call("getlip005events", {HexStr(id), tip});
+    BOOST_REQUIRE_EQUAL(old_page["blocks"].size(), 2U);
+    BOOST_CHECK_EQUAL(old_page["blocks"][0]["blockhash"].get_str(), closure.GetHex());
+    BOOST_CHECK_EQUAL(old_page["cursor"].get_str(), block->GetHash().GetHex());
+    for (const auto& row : old_page["blocks"].getValues()) {
+        BOOST_CHECK_EQUAL(row["phase"].get_str(), "absent");
+        BOOST_CHECK_EQUAL(row["vaultbalance"].getInt<int>(), 0);
+        BOOST_CHECK(row["events"].empty());
+    }
+    const auto new_page = Call("getlip005events", {successor, tip});
+    BOOST_REQUIRE_EQUAL(new_page["blocks"].size(), 2U);
+    BOOST_CHECK_EQUAL(new_page["blocks"][0]["phase"].get_str(), "absent");
+    BOOST_CHECK_EQUAL(new_page["blocks"][1]["phase"].get_str(), "proposed");
 }
 
 BOOST_AUTO_TEST_CASE(deposit_and_top_up)
@@ -398,7 +517,7 @@ BOOST_AUTO_TEST_CASE(bundle_coverage_and_payout)
     BOOST_CHECK_EQUAL(pending["origin"]["blockhash"].get_str(), origin.block.GetHex());
     BOOST_CHECK_EQUAL(pending["heightproposed"].getInt<int>(), 10);
     BOOST_CHECK_EQUAL(pending["score"].getInt<int>(), 12);
-    BOOST_CHECK_EQUAL(pending["lastvote"].getInt<int>(), 105210);
+    BOOST_CHECK_EQUAL(pending["lastvote"].getInt<int>(), 46090);
     BOOST_CHECK(pending["approvedheight"].isNull());
     BOOST_CHECK(pending["lastpayout"].isNull());
     BOOST_CHECK_EQUAL(pending["payout"].getInt<int>(), 4900);

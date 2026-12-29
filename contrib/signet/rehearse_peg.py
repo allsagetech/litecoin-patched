@@ -14,7 +14,7 @@ import time
 from rehearse_bip8 import CHALLENGE, RULES, node, require
 from test_framework.blocktools import add_witness_commitment, create_block
 from test_framework.lip005_deposits import review
-from test_framework.lip007 import HEADER, solve
+from test_framework.lip007 import APPROVAL_SCORE as THRESHOLD, HEADER, PAYOUT_WINDOW, VOTING_WINDOW, solve
 from test_framework.messages import COIN, CTxOut, hash256
 from test_framework.script import CScript, OP_RETURN
 from test_framework.util import PortSeed, get_rpc_proxy, rpc_url
@@ -23,8 +23,27 @@ NET = 10 * COIN
 SHARE = COIN // 100
 RESERVATION = NET + SHARE
 DEPOSIT_FEE = 10000
-THRESHOLD = 52600
+# Include the old 50% boundary and both sides of the current authorization threshold.
+VOTE_CHECKPOINTS = sorted({1, 100, 1000, *range(5000, THRESHOLD, 5000),
+                           VOTING_WINDOW // 2, THRESHOLD - 1, THRESHOLD})
+# Mining at MTP+1 advances time by one second per six blocks. Allow a minute for setup.
+VOTE_CLOCK_STEP = (THRESHOLD + 5) // 6 + 60
 WALLET = "peg-rehearsal"
+
+
+def check_voting_profile(params):
+    require((params["approvalscore"], params["votingwindow"], params["payoutwindow"]) ==
+            (THRESHOLD, VOTING_WINDOW, PAYOUT_WINDOW), params)
+
+
+def check_vote(bundle, proposal_height, score):
+    """Check a continuous run of support votes starting just after proposal."""
+    require(bundle["heightproposed"] == proposal_height and bundle["score"] == score, bundle)
+    require(bundle["lastvote"] == proposal_height + VOTING_WINDOW, bundle)
+    approved = score == THRESHOLD
+    require(bundle["approvedheight"] == (proposal_height + score if approved else None), bundle)
+    require(bundle["lastpayout"] == (proposal_height + score + PAYOUT_WINDOW if approved else None), bundle)
+    return approved
 
 
 def save(out, report):
@@ -213,7 +232,7 @@ def fund(rpc, out, report):
     fee = report["sidechain_transaction_fee"]
     scope = report["scope"]
     require(rpc.getlip007info(scope) == report["start"], "Expected the activated height-1 sidechain")
-    require(rpc.getlip005info()["parameters"]["approvalscore"] == THRESHOLD, "Wrong threshold")
+    check_voting_profile(rpc.getlip005info()["parameters"])
     require(registration(rpc, scope)["vaultbalance"] == 0, "Expected an empty vault")
     rpc.createwallet(WALLET, False, False, "", False, True, True)
     funding = address(rpc)
@@ -290,23 +309,22 @@ def vote(rpc, out, report):
     height = report["proposal_height"]
     tip = rpc.getbestblockhash()
     initial = rpc.getlip005bundle(reg, bid, tip)
-    require(initial["score"] == rpc.getblockcount() - height, initial)
+    check_vote(initial, height, rpc.getblockcount() - height)
     require(rpc.getblockhash(height) == report["proposal_hash"], "Bundle parent changed")
     for score in range(initial["score"] + 1, THRESHOLD + 1):
         block = mine(rpc, script=support)
         require(block.hashPrevBlock == int(tip, 16), "Unexpected parent during vote")
         tip = block.hash
-        if score in (1, 100, 1000, THRESHOLD - 1, THRESHOLD) or score % 5000 == 0:
+        if score in VOTE_CHECKPOINTS:
             stage = rpc.getlip005bundle(reg, bid, tip)
-            require(rpc.getblockcount() == height + score and stage["score"] == score, stage)
-            authorized = score == THRESHOLD
-            require(stage["approvedheight"] == (height + score if authorized else None), stage)
+            require(rpc.getblockcount() == height + score, stage)
+            authorized = check_vote(stage, height, score)
             require(registration(rpc, scope)["authorized"] == (bid if authorized else None), "Authorization mismatch")
             report["scores"].append({"height": height + score, "score":score, "authorized":authorized})
             print("Block", height + score, "score", score, "authorized", authorized, flush=True)
             save(out, report)
     decision = rpc.getlip005bundle(reg, bid, tip)
-    require(decision["score"] == THRESHOLD and decision["approvedheight"] == height + THRESHOLD, decision)
+    check_vote(decision, height, THRESHOLD)
     report["approved"] = {"height": height + THRESHOLD, "block":tip, "score":decision["score"]}
     save(out, report)
 

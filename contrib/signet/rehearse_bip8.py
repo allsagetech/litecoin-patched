@@ -44,8 +44,8 @@ def node(bindir, data, profile="private"):
         port = s.getsockname()[1]
     common = ["-signet", f"-datadir={data}", f"-rpcport={port}"]
     if profile == "private":
-        # The first 61,340 blocks advance median time by about 10,224 seconds.
-        # Leave room for that history before the two-node relay uses wall time.
+        # Leave room for registration and a full withdrawal vote at MTP+1
+        # before the two-node relay uses wall time.
         node_clock = [f"-mocktime={int(time.time()) - 3 * 3600}"]
     else:
         node_clock = []

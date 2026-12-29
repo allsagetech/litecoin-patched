@@ -9,8 +9,8 @@ import shutil
 import struct
 
 from rehearse_peg import (
-    CHALLENGE, COIN, CScript, OP_RETURN, THRESHOLD, WALLET, address, check_balance,
-    hash256, mine, registration, require, running, save, side, vote,
+    CHALLENGE, COIN, CScript, OP_RETURN, VOTE_CLOCK_STEP, WALLET, address, check_balance,
+    check_voting_profile, hash256, mine, registration, require, running, save, side, vote,
 )
 from rehearse_peg import HEADER, CTxOut, RULES, add_witness_commitment, create_block
 from test_framework.lip007 import check_dispatch, check_owned_payout, solve_aux
@@ -96,7 +96,7 @@ def prepare(src, out):
     data = out / "node"
     shutil.copytree(srcdata, data)
     # Only the native source has already mined a full withdrawal vote.
-    new_clock = clock + (8800 if source["mode"] == "native" else 0)
+    new_clock = clock + (VOTE_CLOCK_STEP if source["mode"] == "native" else 0)
     (data / "litecoin.conf").write_text(config.replace(f"mocktime={clock}", f"mocktime={new_clock}"), encoding="ascii")
     r = {**source, "scope": prev["scope"], "node_mocktime": new_clock, "units": "litoshis",
          "reward_amount": REWARD, "net": NET, "payout_fee": SHARE, "scores": [], "transfers": []}
@@ -173,7 +173,7 @@ def spend_and_propose(rpc, out, r):
     scope, miner = r["scope"], r["miner"]
     require(rpc.listwallets() == [WALLET], "Expected the copied private test wallet")
     require(rpc.getlip007info(scope) == r["start"], "Source tips changed")
-    require(rpc.getlip005info()["parameters"]["approvalscore"] == THRESHOLD, "Wrong vote threshold")
+    check_voting_profile(rpc.getlip005info()["parameters"])
     tips = r["start"]["tips"]
     reg = registration(rpc, scope)
     src = r["vault_input"]
